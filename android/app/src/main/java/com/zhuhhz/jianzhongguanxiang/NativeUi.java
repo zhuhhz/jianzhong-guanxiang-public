@@ -55,7 +55,7 @@ final class NativeUi {
     final FrameLayout root;
     final TextView status, details;
     final ImageView image;
-    final Button pick, cancel, save;
+    final Button pick, cancel, save, share;
     private final ScrollView home;
     private final ScrollView previewHost;
     private final LinearLayout preview, footer;
@@ -91,7 +91,8 @@ final class NativeUi {
     private PopupWindow toolsPopup;
     private boolean buildingDialog;
 
-    NativeUi(Activity activity, WebView svg, Runnable choose, Runnable export, Runnable cancelTask, Runnable back) {
+    NativeUi(Activity activity, WebView svg, Runnable choose, Runnable export, Runnable shareOutput,
+        Runnable cancelTask, Runnable back) {
         this.activity=activity; this.svg=svg;
         palette = UiPalette.get(activity, activity.getPreferences(0).getString("ui-theme", "ink"));
         root = new FrameLayout(activity);
@@ -357,7 +358,15 @@ final class NativeUi {
         save.setTextSize(14);
         save.setEnabled(false);
         save.setOnClickListener(v -> export.run());
-        add(footer,save,8);
+        LinearLayout fileActions=row();
+        fileActions.addView(save,new LinearLayout.LayoutParams(0,-2,1));
+        share=button("分享图片",false);
+        share.setVisibility(View.GONE);
+        share.setOnClickListener(v -> shareOutput.run());
+        LinearLayout.LayoutParams shareParams=new LinearLayout.LayoutParams(-2,-2);
+        shareParams.setMarginStart(dp(8));
+        fileActions.addView(share,shareParams);
+        add(footer,fileActions,8);
         unavailableSave=text("当前文件暂不能保存图片",12,1);
         unavailableSave.setGravity(Gravity.CENTER);
         unavailableSave.setMinHeight(dp(44));
@@ -383,6 +392,8 @@ final class NativeUi {
     }
 
     void beginFile() {
+        if (dialog!=null) dialog.dismiss();
+        closeTools();
         previewVisible=true;
         home.setVisibility(View.GONE);
         preview.setVisibility(View.VISIBLE);
@@ -715,9 +726,9 @@ final class NativeUi {
     }
     private String limitsText() {
         return "RAW：提取受支持 ARW、CR2、CR3、NEF、RAF、DNG 的内嵌 JPEG，不进行传感器显影。\n\n"
-            +"PSD／PSB：支持部分保存合成图的分段概览、局部高清和原尺寸 PNG；不重绘图层。未支持的合成类型仅在存在有效缩略图时回退。\n\n"
+            +"PSD／PSB：支持部分保存合成图的分段概览、局部高清和原尺寸 PNG。受限 RGB8 ZIP 合成图可完整解码；不重绘图层。未支持的合成类型仅在存在有效缩略图时回退。\n\n"
             +"TIFF／BigTIFF：支持标准方向、未压缩条带、8／16 位 RGB 或灰度的第一页与局部高清。经典 TIFF 的压缩路径保留 32 MiB 文件上限。\n\n"
-            +"AI：须含有效 PDF 兼容内容，仅显示第一页。\n\nSVG：最多 1 MiB，支持白名单内的静态图形和基础旋转、位移、缩放、数值或结构一致的路径动画。动画的预览 PNG 保存首帧。\n\n"
+            +"AI：须含有效 PDF 兼容内容，仅显示第一页。\n\nSVG：最多 1 MiB，支持白名单内的静态图形、本地渐变、文字、基础内联样式和有限动画。文字使用本机字体，动画的预览 PNG 保存首帧。\n\n"
             +OUTPUT_NOTE+"\n\n大文件使用 64 位偏移分段读取。可读范围取决于格式布局与系统文件提供方。\n\n本地处理，无账号、服务器或原稿上传。";
     }
     private LinearLayout dialogPanel(String title) {

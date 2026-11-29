@@ -133,19 +133,27 @@ export async function prepareAndroidPreview(read: AndroidRead, size: number, nam
     if (format === 'PSD' || format === 'PSB') {
       const header = readPhotoshopHeader(head);
       const description = `${photoshopDescription(header)}；原图 ${header.width} × ${header.height} px`;
+      const canDecodeWhole = header.colorModeId === 3 && header.bitDepth === 8 && [3, 4].includes(header.channels)
+        && size <= LIMITS.photoshopBytes && Math.max(header.width, header.height) <= LIMITS.canvasSide;
+      const decodeWhole = async () => {
+        checkImageBudget(header.width, header.height, size);
+        const bytes = await exact(0, size);
+        const buffer = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+          ? bytes.buffer as ArrayBuffer : new Uint8Array(bytes).buffer;
+        const image = decodePhotoshop(buffer);
+        const compression = image.compression === 2 ? '；ZIP 合成图' : image.compression === 3 ? '；ZIP Prediction 合成图' : '';
+        return rgba(format, image, description + compression, header.width, header.height, undefined);
+      };
       try {
-        if (header.colorModeId === 3 && header.bitDepth === 8 && header.channels === 4
-          && size <= LIMITS.photoshopBytes && Math.max(header.width, header.height) <= LIMITS.canvasSide) {
-          checkImageBudget(header.width, header.height, size);
-          const bytes = await exact(0, size);
-          const buffer = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
-            ? bytes.buffer as ArrayBuffer : bytes.slice().buffer as ArrayBuffer;
-          return rgba(format, decodePhotoshop(buffer), description, header.width, header.height, undefined);
-        }
+        if (canDecodeWhole && header.channels === 4) return await decodeWhole();
         let overview = true;
         const readComposite: AndroidRead = (offset, length) => overview ? ahead.read(offset, length) : exact(offset, length);
         const composite = await openPhotoshopComposite(readComposite, size, header,
-          { rgb16Raw: true, rgb16RawBatchRows: 16, cropRaw8: true });
+          { rgb16Raw: true, rgb16RawBatchRows: 16, cropRaw8: true }).catch(error => {
+          if (canDecodeWhole && error instanceof QuickViewError && error.code === 'UNSUPPORTED_COMPRESSION') return null;
+          throw error;
+        });
+        if (!composite) return await decodeWhole();
         const ratio = Math.min(1, LIMITS.canvasSide / Math.max(composite.width, composite.height));
         const image = await composite.decodeRegion({ x: 0, y: 0, width: composite.width, height: composite.height },
           { width: Math.max(1, Math.round(composite.width * ratio)), height: Math.max(1, Math.round(composite.height * ratio)) },

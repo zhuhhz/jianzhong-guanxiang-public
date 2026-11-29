@@ -1,7 +1,11 @@
 package com.zhuhhz.jianzhongguanxiang;
 
 import android.app.Activity;
+import android.content.ClipData;
+import android.content.ComponentName;
+import android.content.ContentResolver;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -15,6 +19,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.os.Process;
 import android.provider.OpenableColumns;
 import android.util.Base64;
 import android.view.View;
@@ -63,9 +68,10 @@ public class MainActivity extends Activity {
     private byte[] cameraJpeg;
     private int sourceWidth, sourceHeight;
     private boolean regionAvailable, originalPng, fullSizeBitmap;
-    private Uri lastUri;
+    private Uri lastUri, pendingExternalUri;
     private String fileName;
     private PreviewExport pendingExport;
+    private Intent savedImageShare;
     private volatile StreamExport streamExport;
     private volatile int regionRequest;
     private Runnable pendingRegion;
@@ -135,7 +141,7 @@ public class MainActivity extends Activity {
             @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) { return true; }
             @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) { return blocked(); }
         });
-        ui = new NativeUi(this, svgView, this::selectFile, this::exportPreview, () -> {
+        ui = new NativeUi(this, svgView, this::selectFile, this::exportPreview, this::shareSavedImage, () -> {
             invalidateSelection();
             status.setText("已取消处理。");
             enableRetry();
@@ -143,6 +149,8 @@ public class MainActivity extends Activity {
         status = ui.status; details = ui.details;
         ui.setViewportListener(this::requestRegion);
         pickButton = ui.pick; saveButton = ui.save;
+        pickButton.setEnabled(false);
+        status.setText("请选择文件。全部在设备本地处理。");
 
         coreView = new WebView(this);
         restrictWebView(coreView, true);
@@ -162,7 +170,8 @@ public class MainActivity extends Activity {
                         if (destroyed) return;
                         coreReady = "true".equals(result);
                         pickButton.setEnabled(coreReady && !busy && !saving);
-                        status.setText(coreReady ? "请选择文件。全部在设备本地处理。" : "本地解析内核加载失败，请重新安装测试 APK。");
+                        if (coreReady) openPendingExternal();
+                        else status.setText("本地解析内核加载失败，请重新安装应用。");
                     });
                 }
             }
@@ -170,7 +179,57 @@ public class MainActivity extends Activity {
         ui.root.addView(coreView, new android.widget.FrameLayout.LayoutParams(1, 1));
         setContentView(ui.root);
         ui.configurationChanged();
+        receiveExternalFile(getIntent());
         coreView.loadUrl(CORE_HTML);
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        receiveExternalFile(intent);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void receiveExternalFile(Intent intent) {
+        if (intent == null) return;
+        String action = intent.getAction();
+        if (!Intent.ACTION_VIEW.equals(action) && !Intent.ACTION_SEND.equals(action)) return;
+        try {
+            ClipData clip = intent.getClipData();
+            if (clip != null && clip.getItemCount() != 1) throw new IllegalArgumentException();
+            Uri clipped = clip == null ? null : clip.getItemAt(0).getUri();
+            Uri uri;
+            if (Intent.ACTION_VIEW.equals(action)) {
+                uri = intent.getData();
+            } else {
+                Object stream = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+                if (stream != null && !(stream instanceof Uri)) throw new IllegalArgumentException();
+                uri = stream == null ? clipped : (Uri) stream;
+            }
+            if (!isContentUri(uri) || (clipped != null && !clipped.equals(uri)) || !hasReadGrant(uri)) {
+                throw new IllegalArgumentException();
+            }
+            pendingExternalUri = uri;
+            openPendingExternal();
+        } catch (RuntimeException invalidIntent) {
+            status.setText("无法打开分享的文件。请选择单个文件，并允许读取。");
+        }
+    }
+
+    private static boolean isContentUri(Uri uri) {
+        return uri != null && ContentResolver.SCHEME_CONTENT.equals(uri.getScheme())
+            && uri.getAuthority() != null && !uri.getAuthority().isEmpty();
+    }
+
+    private boolean hasReadGrant(Uri uri) {
+        return checkUriPermission(uri, Process.myPid(), Process.myUid(), Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void openPendingExternal() {
+        if (pendingExternalUri == null || !coreReady || saving || pendingExport != null) return;
+        Uri uri = pendingExternalUri;
+        pendingExternalUri = null;
+        openPreview(uri);
     }
 
     @SuppressWarnings("deprecation")
@@ -198,6 +257,7 @@ public class MainActivity extends Activity {
         pickButton.setEnabled(coreReady && !value && !saving);
         ui.setBusy(value);
         saveButton.setEnabled(!value && !saving && currentPreview != null && pendingExport == null);
+        ui.share.setEnabled(!value && !saving && pendingExport == null && savedImageShare != null);
     }
     private void closeSource(SourceFile source) {
         if (source == null) return;
@@ -227,6 +287,7 @@ public class MainActivity extends Activity {
         regionAvailable = originalPng = fullSizeBitmap = false;
         sourceWidth = sourceHeight = 0;
         saveButton.setEnabled(false);
+        setSavedImageShare(null, null);
         ui.setOutput(null, "");
     }
     private static void recycle(Bitmap bitmap) { if (bitmap != null && !bitmap.isRecycled()) bitmap.recycle(); }
@@ -255,12 +316,14 @@ public class MainActivity extends Activity {
             intent.addCategory(Intent.CATEGORY_OPENABLE);
             intent.setType(pendingExport.mime);
             intent.putExtra(Intent.EXTRA_TITLE, pendingExport.title);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
             startActivityForResult(intent, SAVE);
         } catch (Exception | OutOfMemoryError error) {
             if (pendingExport != null) pendingExport.close();
             pendingExport = null;
             setBusy(false);
             status.setText("无法准备保存：" + safeMessage(error));
+            openPendingExternal();
         }
     }
 
@@ -271,15 +334,19 @@ public class MainActivity extends Activity {
             PreviewExport plan = pendingExport;
             pendingExport = null;
             if (plan == null) return;
-            if (uri == null) {
+            if (!isContentUri(uri)) {
                 plan.close();
                 setBusy(busy);
-                status.setText("已取消保存。");
+                status.setText(uri == null ? "已取消保存。" : "保存失败：文件提供方未提供有效的保存位置。");
+                openPendingExternal();
                 return;
             }
             saveDocument(plan, uri);
         } else if (requestCode == PICK) {
-            if (uri != null) openPreview(uri);
+            if (uri != null) {
+                if (!isContentUri(uri)) status.setText("无法打开文件选择器返回的位置。");
+                else if (!saving && pendingExport == null) openPreview(uri);
+            }
             else if (!ui.isPreview()) status.setText("已取消选择文件。");
         }
     }
@@ -292,8 +359,8 @@ public class MainActivity extends Activity {
         int token = selectionToken;
         worker.execute(() -> {
             if (!plan.streamsPng()) {
-                try { plan.write(getContentResolver(), uri, () -> tokenCurrent(token)); showExportResult(plan, null); }
-                catch (Exception | OutOfMemoryError error) { showExportResult(plan, safeMessage(error)); }
+                try { plan.write(getContentResolver(), uri, () -> tokenCurrent(token)); showExportResult(plan, uri, null); }
+                catch (Exception | OutOfMemoryError error) { showExportResult(plan, uri, safeMessage(error)); }
                 finally { plan.close(); }
                 return;
             }
@@ -313,18 +380,43 @@ public class MainActivity extends Activity {
                         }
                     });
                 });
-            } catch (Exception | OutOfMemoryError error) { showExportResult(plan, safeMessage(error)); }
+            } catch (Exception | OutOfMemoryError error) { showExportResult(plan, uri, safeMessage(error)); }
         });
     }
 
-    private void showExportResult(PreviewExport plan, String error) {
+    private void showExportResult(PreviewExport plan, Uri uri, String error) {
         runOnUiThread(() -> {
             if (destroyed) return;
             saving = false;
+            if (error == null) setSavedImageShare(uri, plan.mime);
             setBusy(busy);
             status.setText(error == null ? plan.label.substring(2) + " 已保存 · " + dimensions(plan.width, plan.height)
                 : "保存失败：" + error);
+            openPendingExternal();
         });
+    }
+
+    private void setSavedImageShare(Uri uri, String mime) {
+        savedImageShare = null;
+        if (uri != null && hasReadGrant(uri)) {
+            savedImageShare = new Intent(Intent.ACTION_SEND)
+                .setType(mime)
+                .putExtra(Intent.EXTRA_STREAM, uri)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            savedImageShare.setClipData(ClipData.newRawUri("已保存图片", uri));
+        }
+        ui.share.setVisibility(savedImageShare != null ? View.VISIBLE : View.GONE);
+    }
+
+    private void shareSavedImage() {
+        if (savedImageShare == null || saving || pendingExport != null) return;
+        try {
+            Intent chooser = Intent.createChooser(savedImageShare, "分享已保存图片");
+            chooser.putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, new ComponentName[]{getComponentName()});
+            startActivity(chooser);
+        } catch (RuntimeException error) {
+            status.setText("无法分享已保存图片。请在系统文件管理器中分享。");
+        }
     }
 
     private void openPreview(Uri uri) {
@@ -562,7 +654,7 @@ public class MainActivity extends Activity {
                 }
             } catch (Exception | OutOfMemoryError failure) { error = safeMessage(failure); }
             finally { active.output.close(); active.plan.close(); }
-            showExportResult(active.plan, error.isEmpty() ? null : error);
+            showExportResult(active.plan, active.destination, error.isEmpty() ? null : error);
         });
     }
 

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
+import { deflateSync } from 'node:zlib';
 import { prepareAndroidPreview, type AndroidRead } from '../src/platform/android';
 import { rawPreviewJpeg } from '../src/core/camera-raw';
 import { aiContainer } from './helpers/ai-container';
@@ -47,6 +48,30 @@ test('Android uses the bounded shared Photoshop decoder for a stored RGBA compos
 
 const expectedPhotoshop = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255,
   21, 21, 21, 255, 21, 21, 21, 255, 21, 21, 21, 255];
+
+test('Android decodes bounded ZIP and ZIP Prediction through the full RGB8 composite without exposing a region source', async () => {
+  for (const version of [1, 2] as const) for (const compression of [2, 3]) {
+    const prefix = photoshopPrefix(version, 3, 2, resource(1036, thumbnailData()));
+    prefix.writeUInt16BE(compression, prefix.length - 2);
+    const planar = Buffer.from([0, 1, 2].flatMap(channel =>
+      Array.from({ length: 6 }, (_, pixel) => expectedPhotoshop[pixel * 4 + channel])));
+    if (compression === 3) {
+      for (let x = planar.length - 1; x >= 1; x--) if (x % 3 !== 0) planar[x] -= planar[x - 1];
+    }
+    const bytes = Buffer.concat([prefix, deflateSync(planar)]);
+    const name = version === 1 ? 'zip.psd' : 'zip.psb';
+    const result = await prepareAndroidPreview(source(bytes).read, bytes.length, name);
+    assert.equal(result.metadata.format, version === 1 ? 'PSD' : 'PSB');
+    assert.equal(result.metadata.exportKind, 'bitmapPng');
+    assert.equal(result.metadata.regionAvailable, false);
+    assert.equal(result.nativeRows, undefined);
+    assert.deepEqual([result.metadata.width, result.metadata.height], [3, 2]);
+    assert.deepEqual([...result.payload!], expectedPhotoshop);
+    const truncated = bytes.subarray(0, -1);
+    await assert.rejects(prepareAndroidPreview(source(truncated).read, truncated.length, name),
+      { code: 'INVALID_PHOTOSHOP' });
+  }
+});
 
 for (const extension of ['psd', 'psb']) for (const compression of ['raw', 'rle']) {
   test(`Android adapter decodes actual project-owned ${compression} ${extension} binary through shared core`, async () => {

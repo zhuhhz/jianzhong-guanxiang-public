@@ -28,7 +28,7 @@
 
 ## Android App
 
-Android 1.0.0 支持 Android 8.0 及以上，文件在设备本地处理。新版接入受支持的 SVG 动画，并能分段预览标准方向、8／16 位 RGB 或灰度、未压缩条带的 BigTIFF。大文件读取范围由文件布局和系统文件提供方决定。 [Android 下载](https://github.com/zhuhhz/jianzhong-guanxiang-public/releases) · [构建和格式说明](android/README.md)
+Android 1.1.0 支持 Android 8.0 及以上，文件在设备本地处理。支持从其他 App 打开或接收单个文件，保存后可使用 Android 系统分享面板。新增受限 RGB8 PSD／PSB ZIP 合成图、本地 SVG 渐变和文字预览。已有 BigTIFF 分段读取在 v1.0.0 模拟器上实测打开过 4.03 GiB 的标准方向、16 位灰度、未压缩条带样本。可读范围取决于格式、文件布局及系统文件提供方。 [Android 下载](https://github.com/zhuhhz/jianzhong-guanxiang-public/releases) · [构建和格式说明](android/README.md)
 
 
 **当前代码包含 V1.1 色彩与预览导出、V1.2 AI 分段校验及原尺寸 PNG 流式导出；交付状态：PARTIAL。** 已实现大图概览与按需局部高清、受支持 ICC 到 sRGB 的转换、高质量预览 PNG 保存、PDF 兼容 AI 的原生查看与主动转发 PDF。普通 PDF 的独立选择、预览及首页格式入口已移除；AI 中查看和转发 PDF 的路径保留，微信双端仍待验证。AI 转 PNG 未交付，不引入 PDF 渲染分包或新运行依赖。原尺寸导出仅开放下述已实现的合成图路径，生成和校验成功后直接调用相册保存，无需再次点击；保存失败保留已生成文件供重试。未扩大 SVG 或 PSB RGB16 支持。已有 Node 与构建结果保留，指定两份原尺寸 PNG 的安卓回传字节已核对；新增自动保存流程、当前微信开发者工具运行及 iOS 仍待独立验证。
