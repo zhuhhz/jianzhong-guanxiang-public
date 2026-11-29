@@ -1,4 +1,5 @@
 import { initializeCanvas, readPsd } from 'ag-psd';
+import { Inflate } from 'pako';
 import { checkImageBudget, LIMITS, QuickViewError } from './shared';
 import { applyIcc8, inspectIcc, ICC_MAX_BYTES } from './icc';
 
@@ -119,17 +120,49 @@ export function decodePhotoshop(buffer: ArrayBuffer) {
   offset = layersStart + layerLength;
   if (offset + 2 > bytes.byteLength) invalid('文件没有保存完整的合成图。');
   const compression = view.getUint16(offset);
-  if (compression > 1) {
-    throw new QuickViewError('UNSUPPORTED_COMPRESSION', `${photoshopDescription(header)}，压缩方式 ${compression === 2 ? 'ZIP' : compression === 3 ? 'ZIP Prediction' : compression}；当前仅支持 Raw / RLE 合成图。请让发件人导出 PNG/JPG。`);
+  if (compression > 3) {
+    throw new QuickViewError('UNSUPPORTED_COMPRESSION', `${photoshopDescription(header)}，压缩方式 ${compression}；完整 RGB8 解码支持 Raw / RLE / ZIP。请让发件人导出 PNG/JPG。`);
   }
-  validateComposite(bytes, view, offset + 2, header, compression);
+  if (compression < 2) validateComposite(bytes, view, offset + 2, header, compression);
 
   // A small header adaptation avoids the library's unrelated layer/pattern parsers.
   // The budget reserves the original, this composite copy, and a possible native bridge copy.
   const prefixLength = header.version === 2 ? 42 : 38;
-  const composite = new Uint8Array(prefixLength + bytes.byteLength - offset);
+  const composite = new Uint8Array(prefixLength + (compression < 2 ? bytes.byteLength - offset : 2 + header.width * header.height * header.channels));
   composite.set(bytes.subarray(0, 26));
-  composite.set(bytes.subarray(offset), prefixLength);
+  if (compression < 2) composite.set(bytes.subarray(offset), prefixLength);
+  else {
+    // Existing pako inflater, bounded output directly into the already-budgeted
+    // Raw composite envelope. Never hand a compressed stream to ag-psd.
+    const encoded = bytes.subarray(offset + 2), start = prefixLength + 2;
+    if (encoded.length < 6 || (encoded[0] & 15) !== 8 || ((encoded[0] << 8 | encoded[1]) % 31) !== 0 || (encoded[1] & 32)) {
+      invalid('Photoshop ZIP 数据不是受支持的 zlib 流。');
+    }
+    let written = start;
+    const inflater = new Inflate({ chunkSize: 16384 });
+    inflater.onData = chunk => {
+      if (chunk.length > composite.length - written) invalid('Photoshop ZIP 解压像素超过图像尺寸。');
+      composite.set(chunk, written); written += chunk.length;
+    };
+    try {
+      for (let at = 0; at < encoded.length; at += 16384) {
+        inflater.push(encoded.subarray(at, at + 16384), at + 16384 >= encoded.length);
+        if (inflater.err || (inflater.ended && at + 16384 < encoded.length)) invalid('Photoshop ZIP 数据损坏或包含多余数据。');
+      }
+    } catch (error) {
+      if (error instanceof QuickViewError) throw error;
+      invalid('Photoshop ZIP 数据损坏。');
+    }
+    if (!inflater.ended || inflater.strm.total_in !== encoded.length || written !== composite.length) {
+      invalid('Photoshop ZIP 数据截断、包含多余流或像素数与图像尺寸不符。');
+    }
+    if (compression === 3) {
+      // RGB8 prediction restarts on every planar scanline, including alpha.
+      for (let row = start; row < composite.length; row += header.width) {
+        for (let x = 1; x < header.width; x++) composite[row + x] += composite[row + x - 1];
+      }
+    }
+  }
   try {
     const document = readPsd(composite, {
       useImageData: true, skipLayerImageData: true, skipThumbnail: true,
@@ -149,7 +182,7 @@ export function decodePhotoshop(buffer: ArrayBuffer) {
     }
     applyIcc8(pixels, color);
     return { kind: 'raster' as const, format: header.format, width: header.width, height: header.height,
-      pixels, colorMode: header.colorMode, bitDepth: header.bitDepth,
+      pixels, colorMode: header.colorMode, bitDepth: header.bitDepth, compression,
       warnings: [
         ...(header.format === 'PSB' ? ['PSB 预览为实验性支持，仅适用于限制范围内已保存合成图的文件。'] : []),
         '显示文件内保存的合成图；不重新渲染图层。',

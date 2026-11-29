@@ -18,7 +18,7 @@
 
 **授权范围。** 第三方依赖、外部测试素材和其他单独授权的资源各自适用其许可，详见 [第三方许可声明](THIRD_PARTY_NOTICES.md) 与 [licenses/](licenses/)。品牌 Logo、项目名称和项目标识的授权独立于软件许可。用户自行导入的设计原稿版权归其原权利人所有。二次发布请清楚标明修改情况，明确区分衍生版本和官方版本。
 
-鉴中观象是一款免费、公益、隐私优先的**微信原生小程序**，用于本地查看受支持的相机 RAW、PSD、PSB、TIFF、PDF 兼容 AI 与受支持的 SVG 图形及基础动画，并在受支持的格式上保存原尺寸 PNG 或相机内嵌 JPG。文件从微信聊天文件/图片或相册原图选择，RAW可用性以实际返回字节为准；不上传到开发者服务器、不改原稿，无需额外注册账号。AI 中保留微信原生 PDF 查看与主动转发 PDF 副本；不接收独立 PDF 文件，也不提供 AI 转 PNG。PNG 文件分享仍不提供。微信端通过系统能力查看 PDF 兼容内容。
+鉴中观象是一款免费、公益、隐私优先的**微信原生小程序**，用于本地查看受支持的相机 RAW、PSD、PSB、TIFF、PDF 兼容 AI 与受支持的 SVG 图形及基础动画，并在受支持的格式上保存原尺寸 PNG 或相机内嵌 JPG。文件从微信聊天文件/图片或相册原图选择，RAW可用性以实际返回字节为准；不上传到开发者服务器、不改原稿，无需额外注册账号。AI 中保留微信原生 PDF 查看与主动转发 PDF 副本；不接收独立 PDF 文件，也不提供 AI 转 PNG。工具中可主动分享已生成图片，复用微信原生图片分享菜单。微信端通过系统能力查看 PDF 兼容内容。
 
 界面提供青墨、宣纸、夜墨三种主题，本地保存偏好；格式卡片、缩放控件和主题浮层使用新拟态同色表面、明暗双影，按下及主题选中时使用内凹双影。首页选文件、打开/分享 PDF、保存原尺寸图片等主要按钮统一复用主题强调色、轻微凸面渐变与外阴影，按下呈内凹反馈，主按钮点击高度至少44px；返回、缩放等辅助操作保留同色表面并统一内凹按压反馈；首页文件标识使用强调色底、薄荷折角与细线条。复用主题变量，保留原有布局、文字对比、点击区域和安全区；本轮新样式尚待微信实际显示验证。既有主题浮层展开采用160–180ms淡入与轻微上移，切换配色采用180ms过渡，不改变设计稿或导出颜色。双边均不超过32 px的极小PSD/PSB使用最近邻色块预览，普通设计稿保持平滑缩放；此调整仅影响显示。
 
@@ -103,7 +103,7 @@ pnpm build
 | 微信聊天文件（合并全部类型） | `wx.chooseMessageFile({type:'all'})`，无`extension` | 选后校验实际格式；真实CR3即使被分类为视频并返回`.mp4`名称，Node桥接仍按`crx`容器识别并提取6720×4480 JPEG；手机能否列出该CR3仍待验证。 |
 | 手机相册 | `chooseMedia({count:1,mediaType:['image'],sourceType:['album'],sizeType:['original']})` | 不请求相机或主动压缩；“原图”请求不等于相机RAW原稿 |
 
-聊天选择器返回空列表时，Android 可尝试从聊天中打开 `.psd` 文件，再在微信的打开方式中选择「用鉴中观象打开」。新版通过 `supportedMaterials` 声明 PSD，接收微信在场景 `1173` 交付的本地文件，并复用原有文件校验、预览和保存。体验版须先上传并设为体验版，再确认手机是否显示该入口。原生菜单和原稿交付待实测，正式版入口依赖微信审核与发布。[微信聊天素材打开](https://developers.weixin.qq.com/miniprogram/dev/framework/material/support_material.html)
+聊天选择器返回空列表时，Android 可尝试从聊天中打开 `.psd`、`.png` 或 `.jpg` 文件，再在微信的打开方式中选择「用鉴中观象打开」。新版通过 `supportedMaterials` 声明 PSD、PNG、JPG，接收微信在场景 `1173` 交付的本地文件，并复用原有文件校验、预览和保存。体验版须先上传并设为体验版，再确认手机是否显示该入口。原生菜单和原稿交付待实测，正式版入口依赖微信审核与发布。[微信聊天素材打开](https://developers.weixin.qq.com/miniprogram/dev/framework/material/support_material.html)
 
 依据[微信聊天文件选择文档](https://developers.weixin.qq.com/miniprogram/dev/api/media/image/wx.chooseMessageFile.html)与[相册选择文档](https://developers.weixin.qq.com/miniprogram/dev/api/media/video/wx.chooseMedia.html)，`extension`仅在`type:'file'`生效；因此`type:'all'`不能在微信列表里预先隐藏无关格式，本工具在选中后再验证和拒绝。相册接口也没有RAW专用筛选参数，仅请求原图，不修改系统图片筛选器。接口及原图参数不能证明返回的是RAW。PC相册窗口仍按系统支持的图片类型筛选，查看相机原文件应使用主按钮的聊天入口。
 
@@ -245,14 +245,14 @@ PDF副本可能保留Illustrator编辑数据和元数据，不宣称已清除隐
 
 | 格式 | 实现与边界 |
 | --- | --- |
-| PSD | 真实 `8BPS` v1 校验；32 MiB 预算内保留 RGB8、3/4 通道 Raw/RLE 完整合成图及透明度路径；超出预算时采用受支持的RGB8 Raw/RLE或RGB16 Raw分段概览与按需高清，预览单边≤1365 px。“保存预览 PNG”保持完整概览；受支持的RGB8三通道Raw/RLE与RGB16 Raw可另走原尺寸流式导出，不开放未验证的透明合成图。解码失败时仅有合格1036内嵌JPEG才显示缩略图，此时不开放PNG导出。 |
+| PSD | 真实 `8BPS` v1 校验；32 MiB 及既有图像/内存预算内支持 RGB8、3/4 通道 Raw/RLE/ZIP/ZIP Prediction 完整合成图及透明度路径；ZIP 完整 PNG 直接复用保存；超出预算时采用受支持的RGB8 Raw/RLE或RGB16 Raw分段概览与按需高清，预览单边≤1365 px。“保存预览 PNG”保持完整概览；受支持的RGB8三通道Raw/RLE与RGB16 Raw可另走原尺寸流式导出，不开放未验证的透明合成图。解码失败时仅有合格1036内嵌JPEG才显示缩略图，此时不开放PNG导出。 |
 | PSB | **实验性**；真实 `8BPS` v2、64位区段/32位RLE行表校验；RGB8三通道Raw/RLE复用预览与原尺寸流式路径，原尺寸导出仅有项目生成样本的Node证据。自产36 MiB Raw PSB仅有Node预览证据；此前本地413×413参考PSB解码与参考PNG全像素一致，不构成任意大PSB兼容性承诺。PSB RGB16尚不支持。 |
-| SVG | 严格 XML 解析及允许列表重建；path、rect、circle、ellipse、line、polyline、polygon、g、fill/stroke、transform、viewBox；原生 image 预览、透明背景与缩放。Canvas 能加载时才开放 PNG；超限或加载失败会说明原因。 |
+| SVG | 严格 XML 解析及允许列表重建；path、rect、circle、ellipse、line、polyline、polygon、g、fill/stroke、transform、viewBox，以及本地线性/径向渐变、text/tspan 和受限内联样式；原生 image 预览、透明背景与缩放。Canvas 能加载时才开放 PNG；超限或加载失败会说明原因。 |
 | AI | 必须为 `.ai` 且具有 PDF 头、有效索引位置、根引用、EOF 和可见 Illustrator 标识；通过后仅将已校验字节写入本地 PDF 副本，调用微信 `openDocument` 预览，新增独立主动分享PDF按钮。四页公开样本已在桌面查看器显示，另有2份用户私有 AI 在桌面及 Android 微信本地查看器实际预览；不代表所有 AI 均兼容。不提供AI转PNG。 |
 
-完整缓冲区解码不支持 CMYK/Lab/灰度等非 RGB 模式、16/32-bit、ZIP 或缺失合成图；原RGB8分段路径仍限3通道。新增PSD RGB16分段路径只支持RAW，校验全部通道长度并跳过独立额外通道；负主图层/Lr16计数所声明的16位合成透明度、16位RLE/ZIP及PSB RGB16均不支持。有合格1036缩略图时仍可仅显示该缩略图；旧1033 BGR 缩略图明确不支持。不承诺 GB 级或任意尺寸 PSB。历史非 PDF 兼容 AI、加密 AI、标识仅存在于压缩对象而不可确认身份的 AI 仍不支持；AI 检查是有界兼容筛查，完整 PDF 有效性由微信查看器决定。
+完整缓冲区解码不支持 CMYK/Lab/灰度等非 RGB 模式、16/32-bit 或缺失合成图；RGB8 ZIP/ZIP Prediction 仅在原有完整解码预算内开放；原RGB8分段路径仍限3通道。新增PSD RGB16分段路径只支持RAW，校验全部通道长度并跳过独立额外通道；负主图层/Lr16计数所声明的16位合成透明度、16位RLE/ZIP及PSB RGB16均不支持。有合格1036缩略图时仍可仅显示该缩略图；旧1033 BGR 缩略图明确不支持。不承诺 GB 级或任意尺寸 PSB。历史非 PDF 兼容 AI、加密 AI、标识仅存在于压缩对象而不可确认身份的 AI 仍不支持；AI 检查是有界兼容筛查，完整 PDF 有效性由微信查看器决定。
 
-SVG 的文字、CSS/style、渐变、defs/use、图片、滤镜、蒙版、复杂动画组合和嵌套 svg 等当前**明确拒绝**，不会静默删减后当作正确预览。脚本、事件、DOCTYPE/实体、foreignObject、外部 URL、data URI、额外命名空间等均拒绝。源 SVG 从不直接传给渲染 API，没有 web-view 或外部素材请求。根百分比尺寸在有 viewBox 时归一化；其他百分比几何不支持。[官方 image 限制](https://developers.weixin.qq.com/miniprogram/dev/component/image.html)
+SVG 支持本地 defs 中的线性/径向渐变、文字/tspan、简单内联 style，以及下述基础动画。文字使用本机字体，排版可能与原稿不同。样式表、CSS 动画、use、图片、滤镜、蒙版、嵌套 svg 等仍明确拒绝，不会静默删减后当作正确预览。脚本、事件、DOCTYPE/实体、foreignObject、外部 URL、data URI、额外命名空间等均拒绝。源 SVG 从不直接传给渲染 API，没有 web-view 或外部素材请求。根百分比尺寸在有 viewBox 时归一化；渐变坐标支持百分比，其他百分比几何仍受限。[官方 image 限制](https://developers.weixin.qq.com/miniprogram/dev/component/image.html)
 
 ## AI 的 PDF 兼容内容边界
 
@@ -260,6 +260,14 @@ SVG 的文字、CSS/style、渐变、defs/use、图片、滤镜、蒙版、复�
 - 点击“分享 PDF 到聊天”时直接调用微信分享接口，不先异步生成、复制或检查文件，避免丢失用户点击手势；取消分享不报错，分享完成前保留副本。原始PDF可能含私有编辑数据与元数据，不代表已脱敏。
 - 当前不提供AI转PNG。离线开源渲染试验发现3份私人AI的复杂非隔离透明组无法可靠还原，可能出现严重错色；依照预览工具定位，已撤出该渲染实现、分包、字体和新增依赖，不输出残缺PNG。调查证据仅留在忽略目录，不随代码交付。PNG保存提供受支持的PSD/PSB、TIFF及SVG路径。
 - AI 内查看与转发 PDF 的本轮调整尚未在微信开发者工具、Android、iOS 验证，均为 **NOT_RUN**；既有 AI 原生预览的历史实测不视为当前分享通过。自动 GUI 操作仍暂停。
+
+## 2026-11-28 稳定性与兼容整理
+
+本次微信源码快照对应私有开发提交 `410c7bce32a0de65cde1983774315afeda651594`，公开仓库保留自身独立历史。
+
+本轮按 [稳定性清单](docs/stability-roadmap.md) 增补聊天直开 PNG/JPG、预算内 RGB8 ZIP 解码、CMYK 缩略图回退、SVG 静态子集与工具中的“分享图片”。分享只使用已有图片，不重新生成或压缩；优先已有原尺寸 PNG，其次按当前 RAW 优化状态选择概览或相机 JPG。原相册保存入口保留。菜单打开成功不等于图片已发送，微信侧分享压缩行为仍需真机验证。
+
+本次更新以微信小程序为范围，Android 平台与 APK 继续按独立流程维护，本次未重建或替换 APK。CMYK 完整显影、大图 ZIP、TIFF 多页和 AI 转 PNG 继续按当前限制处理。微信原生打开方式、分享与新增 SVG 特性的 Android/iOS 验证均为 NOT_RUN。
 
 ## SVG 基础动画预览
 

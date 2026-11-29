@@ -210,25 +210,26 @@ function importNote(file: ChosenFile, format: string, size: number): string {
 }
 
 async function originalImagePreview(file: ChosenFile, size: number, format: 'JPEG' | 'PNG', token: number): Promise<PreparedPreview> {
+  const rawHint = file.source === 'chat-open' ? '' : '原始 RAW 不可用；';
   checkFileSize(format, size);
-  if (typeof wx.getImageInfo !== 'function') throw new QuickViewError('API_UNAVAILABLE', `取得的是 ${format} 图像，原始 RAW 不可用；当前微信无法读取图像信息，请升级后重试。`);
+  if (typeof wx.getImageInfo !== 'function') throw new QuickViewError('API_UNAVAILABLE', `取得的是 ${format} 图像，${rawHint}当前微信无法读取图像信息，请升级后重试。`);
   const image = await new Promise<WechatMiniprogram.GetImageInfoSuccessCallbackResult>((resolve, reject) => wx.getImageInfo({ src: file.path,
-    success: resolve, fail: error => reject(nativeError(error, `实际取得的是 ${format} 图像，原始 RAW 不可用；微信无法解码该图片。`)),
+    success: resolve, fail: error => reject(nativeError(error, `实际取得的是 ${format} 图像，${rawHint}微信无法解码该图片。`)),
   }));
   assertCurrent(token);
   if (typeof image.type !== 'string' || !(format === 'JPEG' ? ['jpg', 'jpeg'] : ['png']).includes(image.type.toLowerCase())) {
     throw new QuickViewError('INVALID_IMAGE', '图片文件头与原生解码结果不一致，已停止预览。');
   }
   try { checkImageBudget(image.width, image.height, size); }
-  catch (error) { throw new QuickViewError('IMAGE_BUDGET', `取得的是 ${format} 图像，原始 RAW 不可用。${error instanceof Error ? error.message : '图片超出安全预算。'}`); }
+  catch (error) { throw new QuickViewError('IMAGE_BUDGET', `取得的是 ${format} 图像，${rawHint}${error instanceof Error ? error.message : '图片超出安全预算。'}`); }
   if (await statSize(file.path) !== size) throw new QuickViewError('FILE_CHANGED', '返回的图片已变化，请重新选择。');
   assertCurrent(token);
   const rotated = ['left', 'right', 'left-mirrored', 'right-mirrored'].includes(image.orientation);
   const width = rotated ? image.height : image.width, height = rotated ? image.width : image.height;
   return { info: { format, filename: file.name, filesize: size, width, height, previewAvailable: true,
     exportSupported: typeof wx.saveImageToPhotosAlbum === 'function' && wx.canIUse('saveImageToPhotosAlbum'), warnings: [
-      importNote(file, format, size), `实际可用图像：${width} × ${height} px。取得的是普通 ${format} 图像，原始 RAW 不可用，不启用传感器显影或 RAW 高清。`,
-      '相册“原图”或聊天图片可能仍是转换图/预览副本；如需 RAW，请将相机原稿以文件形式发送后从聊天文件导入。',
+      importNote(file, format, size), `实际可用图像：${width} × ${height} px。${rawHint ? `取得的是普通 ${format} 图像，原始 RAW 不可用，不启用传感器显影或 RAW 高清。` : ''}`,
+      ...(rawHint ? ['相册“原图”或聊天图片可能仍是转换图/预览副本；如需 RAW，请将相机原稿以文件形式发送后从聊天文件导入。'] : []),
       '应用直接使用并保存微信返回的图片路径，不压缩、不改写像素、不转换为 PNG；相册最终保存行为以微信实际结果为准。',
     ] }, originalImage: format, previewPath: file.path, exportPath: file.path, exportSize: { width, height } };
 }
@@ -625,8 +626,9 @@ export async function preparePreview(file: ChosenFile, canvas: WechatMiniprogram
       if (imageType !== 'RAW') throw new QuickViewError('FILE_TOO_LARGE', `${imageType === 'JPEG' || imageType === 'PNG' ? `取得的是 ${imageType} 普通图像，原始 RAW 不可用；` : ''}文件超过 32 MiB 限制，已停止读取。`);
     }
     let format = detectFormat(head, file.name);
-    if (file.source === 'chat-open' && format !== 'PSD') {
-      throw new QuickViewError('INVALID_PHOTOSHOP', '聊天直接打开需要有效的 PSD 文件。');
+    if (file.source === 'chat-open') {
+      const expected = /\.psd$/i.test(file.name) ? 'PSD' : /\.png$/i.test(file.name) ? 'PNG' : /\.jpe?g$/i.test(file.name) ? 'JPEG' : '';
+      if (format !== expected) throw new QuickViewError('INVALID_CHAT_FILE', '聊天直接打开的文件内容与 PSD、PNG 或 JPG 文件名不符。');
     }
     const read = async (offset: number, length: number) => {
       assertCurrent(token); const bytes = new Uint8Array(await readRange(file.path, length, offset)); assertCurrent(token); return bytes;
@@ -762,6 +764,11 @@ export async function preparePreview(file: ChosenFile, canvas: WechatMiniprogram
       if (header.version === 1 && header.colorModeId === 3 && header.bitDepth === 16) {
         return await largePhotoshopPreview(file, size, header, canvas, token, ownedPaths);
       }
+      if (header.colorModeId !== 3 || header.bitDepth !== 8 || ![3, 4].includes(header.channels)) {
+        // Unsupported color layouts only need the existing bounded thumbnail
+        // reader. Do not read their entire source merely to reject decoding.
+        return await largePhotoshopPreview(file, size, header, canvas, token, ownedPaths);
+      }
       try {
         checkFileSize(format, size);
         if (header.width > LIMITS.canvasSide || header.height > LIMITS.canvasSide) {
@@ -841,14 +848,21 @@ export async function preparePreview(file: ChosenFile, canvas: WechatMiniprogram
         return { info, previewPath };
       }
     }
-    const image = decodePhotoshop(buffer);
+    let image: ReturnType<typeof decodePhotoshop>;
+    try { image = decodePhotoshop(buffer); }
+    catch (error) {
+      if (!(error instanceof QuickViewError) || !['UNSUPPORTED_PHOTOSHOP', 'UNSUPPORTED_COMPRESSION'].includes(error.code)) throw error;
+      return await largePhotoshopPreview(file, size, readPhotoshopHeader(head), canvas, token, ownedPaths);
+    }
     info.width = image.width; info.height = image.height; info.colorMode = image.colorMode; info.bitDepth = image.bitDepth; info.warnings = image.warnings;
     const previewPath = await rasterPng(canvas, image);
     ownedPaths.push(previewPath);
     assertCurrent(token);
     info.exportSupported = true;
     return { info, previewPath, exportPath: previewPath, exportSize: { width: image.width, height: image.height },
-      prepareNative: nativeExporter(file, size, readPhotoshopHeader(head), token) };
+      // A bounded ZIP composite already produced its full-size PNG. Reuse it;
+      // the independent large-file row exporter remains Raw/RLE only.
+      prepareNative: image.compression < 2 ? nativeExporter(file, size, readPhotoshopHeader(head), token) : undefined };
   } catch (error) {
     if (token === generation) await cleanupPreview();
     else await Promise.all(ownedPaths.map(path => { generatedPngs.delete(path); return removeFile(path); }));
@@ -865,6 +879,34 @@ export async function openAiDocument(path: string): Promise<void> {
   try { await new Promise<void>((resolve, reject) => wx.openDocument({ filePath: path, fileType: 'pdf', showMenu: false,
     success: () => resolve(), fail: error => reject(nativeError(error, '微信无法打开该 PDF；可能是结构不完整或当前平台不支持。')),
   })); } finally { await release(); }
+}
+
+/** Share an already prepared local image; no recompression, new export or album write. */
+export function sharePreparedImage(path: string, isCurrent: () => boolean): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (!path || !/^(?:wxfile:\/\/|http:\/\/tmp\/|\/|[A-Za-z]:[\\/])\S/.test(path)) {
+      reject(new QuickViewError('INVALID_IMAGE_PATH', '分享图片需要有效的本地文件，请重新打开文件。')); return;
+    }
+    if (!isCurrent()) { reject(new QuickViewError('CANCELLED', '已离开此次预览。')); return; }
+    if (typeof wx.showShareImageMenu !== 'function' || !wx.canIUse('showShareImageMenu')) {
+      reject(new QuickViewError('API_UNAVAILABLE', '当前微信不支持图片分享菜单，请先保存到相册后分享。')); return;
+    }
+    const release = holdPdf(path);
+    let finished = false;
+    const finish = (error?: Error) => {
+      if (finished) return;
+      finished = true;
+      void release().then(() => error ? reject(error) : resolve(), reject);
+    };
+    const fail = (error: WechatMiniprogram.GeneralCallbackResult) => {
+      const mapped = nativeError(error, '图片分享菜单打开失败，请重试或先保存到相册。');
+      finish(mapped instanceof QuickViewError && mapped.code.startsWith('PRIVACY_') ? mapped
+        : /cancel/i.test(error.errMsg || '') ? new QuickViewError('SHARE_CANCELLED', '已取消分享。') : mapped);
+    };
+    // Native sharing is invoked in the user's tap stack, before any async I/O.
+    try { wx.showShareImageMenu({ path, success: () => finish(), fail }); }
+    catch (error) { fail({ errMsg: error instanceof Error ? error.message : String(error) }); }
+  });
 }
 
 /** Invoke directly from the tap handler: asynchronous file work would lose the native user gesture. */

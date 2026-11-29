@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { deflateSync } from 'node:zlib';
 import test from 'node:test';
 import { createRequire } from 'node:module';
 import { decodePhotoshop, readPhotoshopHeader } from '../src/core/photoshop';
@@ -13,6 +14,36 @@ const localPath = (name: string) => join(process.cwd(), '.local-fixtures/photosh
 const localFixture = (name: string) => new Uint8Array(readFileSync(localPath(name)));
 const buffer = (bytes: Uint8Array) => bytes.slice().buffer as ArrayBuffer;
 const decode = (name: string) => decodePhotoshop(buffer(fixture(name)));
+function zippedComposite(raw: Uint8Array, compression: 2 | 3, pixels?: Uint8Array): Uint8Array {
+  const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength), header = readPhotoshopHeader(raw);
+  let at = 26;
+  for (const wide of [false, false, header.version === 2]) {
+    const count = wide ? 8 : 4, length = view.getUint32(at + (wide ? 4 : 0));
+    at += count + length;
+  }
+  let plane = pixels?.slice() ?? raw.slice(at + 2);
+  if (!pixels && view.getUint16(at) === 1) {
+    const rows = header.height * header.channels, entry = header.version === 2 ? 4 : 2;
+    plane = new Uint8Array(rows * header.width);
+    let encoded = at + 2 + rows * entry, out = 0;
+    for (let row = 0; row < rows; row++) {
+      const length = entry === 4 ? view.getUint32(at + 2 + row * entry) : view.getUint16(at + 2 + row * entry);
+      const end = encoded + length;
+      while (encoded < end) {
+        const command = raw[encoded++];
+        if (command < 128) for (let n = 0; n <= command; n++) plane[out++] = raw[encoded++];
+        else if (command > 128) { plane.fill(raw[encoded++], out, out + 257 - command); out += 257 - command; }
+      }
+    }
+    assert.equal(out, plane.length);
+  }
+  if (compression === 3) for (let row = 0; row < plane.length; row += header.width) {
+    for (let x = header.width - 1; x > 0; x--) plane[row + x] -= plane[row + x - 1];
+  }
+  const encoded = deflateSync(plane), result = new Uint8Array(at + 2 + encoded.length);
+  result.set(raw.subarray(0, at)); new DataView(result.buffer).setUint16(at, compression);
+  result.set(encoded, at + 2); return result;
+}
 const fails = (bytes: Uint8Array, code: string) => assert.throws(() => decodePhotoshop(buffer(bytes)),
   (error: unknown) => error instanceof QuickViewError && error.code === code);
 const opaque = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255,
@@ -68,6 +99,24 @@ test('header reads a prefix and a nonzero-offset typed array', () => {
   });
 });
 
+test('bounded RGB8 ZIP and prediction preserve PSD/PSB planar colors and merged transparency', () => {
+  for (const extension of ['psd', 'psb']) for (const name of ['raw', 'alpha']) for (const compression of [2, 3] as const) {
+    const raw = fixture(`generated-${name}.${extension}`);
+    const expected = decodePhotoshop(buffer(raw)), actual = decodePhotoshop(buffer(zippedComposite(raw, compression)));
+    assert.deepEqual(actual.pixels, expected.pixels);
+    assert.deepEqual([actual.width, actual.height, actual.compression], [expected.width, expected.height, compression]);
+  }
+});
+
+test('ZIP output is bounded and rejects corrupt checksums, truncated bytes, surplus pixels and concatenated streams', () => {
+  const raw = fixture('generated-raw.psd'), zip = zippedComposite(raw, 2);
+  fails(zip.subarray(0, zip.length - 2), 'INVALID_PHOTOSHOP');
+  const corrupt = zip.slice(); corrupt[corrupt.length - 1] ^= 0xff; fails(corrupt, 'INVALID_PHOTOSHOP');
+  for (const length of [17, 19, 200000]) fails(zippedComposite(raw, 2, new Uint8Array(length)), 'INVALID_PHOTOSHOP');
+  fails(new Uint8Array(Buffer.concat([zip, deflateSync(new Uint8Array())])), 'INVALID_PHOTOSHOP');
+  fails(new Uint8Array(Buffer.concat([zip, Buffer.from([0, 0, 0])])), 'INVALID_PHOTOSHOP');
+});
+
 test('signature, version, reserved bytes and truncated headers are rejected', () => {
   fails(new Uint8Array(25), 'INVALID_PHOTOSHOP');
   for (const [position, value] of [[0, 0], [5, 3], [6, 1]]) {
@@ -88,9 +137,9 @@ test('unsupported Photoshop errors describe actual header fields and a usable im
   assert.throws(() => decodePhotoshop(buffer(cmyk)), (error: unknown) => error instanceof QuickViewError
     && error.code === 'UNSUPPORTED_PHOTOSHOP' && /CMYK/.test(error.message)
     && /8 位/.test(error.message) && /3 通道/.test(error.message) && /PNG\/JPG/.test(error.message));
-  const zip = fixture('generated-raw.psb'); new DataView(zip.buffer).setUint16(42, 3);
+  const zip = fixture('generated-raw.psb'); new DataView(zip.buffer).setUint16(42, 4);
   assert.throws(() => decodePhotoshop(buffer(zip)), (error: unknown) => error instanceof QuickViewError
-    && error.code === 'UNSUPPORTED_COMPRESSION' && /ZIP Prediction/.test(error.message) && /PNG\/JPG/.test(error.message));
+    && error.code === 'UNSUPPORTED_COMPRESSION' && /4/.test(error.message) && /PNG\/JPG/.test(error.message));
 });
 
 test('dimensions, file size and estimated memory are bounded before decoding', () => {
@@ -115,8 +164,8 @@ test('PSD and PSB section lengths cannot escape the file, including unsafe uint6
   fails(truncated, 'INVALID_PHOTOSHOP');
 });
 
-test('ZIP and unknown composite compression are rejected before inflate/allocation', () => {
-  for (const compression of [2, 3, 99]) {
+test('unknown composite compression is rejected before inflate/allocation', () => {
+  for (const compression of [4, 99]) {
     const bytes = fixture('generated-raw.psb'); new DataView(bytes.buffer).setUint16(42, compression);
     fails(bytes, 'UNSUPPORTED_COMPRESSION');
   }

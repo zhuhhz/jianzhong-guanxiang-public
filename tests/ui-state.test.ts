@@ -38,6 +38,7 @@ function loadPage(overrides: Record<string, unknown> = {}, wxOverrides: Record<s
     saveRawJpeg: async (path: string) => { saved.push(path); },
     saveNativePng: async (path: string) => { nativeSaved.push(path); },
     sharePdfDocument: async () => {},
+    sharePreparedImage: async () => {},
     cleanupPreview: async () => { cleanups++; },
     ...overrides,
   };
@@ -86,7 +87,7 @@ test('chat material opens in the normal PSD preview without reopening the file p
   let pending: typeof file | 'unavailable' | undefined = file, prepared = 0;
   const { page, toasts, modals } = loadPage({ chooseDesignFile: () => assert.fail('direct open invoked the selector'),
     preparePreview: async (chosen: unknown) => { assert.equal(chosen, file); prepared++; return preview; } },
-  { getApp: () => ({ takeChatPsd: () => { const next = pending; pending = undefined; return next; } }) });
+  { getApp: () => ({ takeChatFile: () => { const next = pending; pending = undefined; return next; } }) });
   page.onShow();
   await waitFor(() => !page.data.busy, 'direct open completed');
   assert.equal(prepared, 1);
@@ -96,8 +97,59 @@ test('chat material opens in the normal PSD preview without reopening the file p
   pending = file; page.setData({ busy: true }); page.onShow();
   assert.equal(prepared, 1); assert.match(toasts[toasts.length - 1]?.title, /当前操作/);
   pending = 'unavailable'; page.setData({ busy: false }); page.onShow();
-  assert.equal(page.data.errorCode, 'CHAT_PSD_UNAVAILABLE'); assert.equal(page.data.previewPath, preview.previewPath);
-  assert.equal(modals.length, 1); assert.match(modals[0].content ?? '', /微信未提供可读取的 PSD/);
+  assert.equal(page.data.errorCode, 'CHAT_FILE_UNAVAILABLE'); assert.equal(page.data.previewPath, preview.previewPath);
+  assert.equal(modals.length, 1); assert.match(modals[0].content ?? '', /微信未提供可读取的 PSD、PNG 或 JPG/);
+});
+
+test('image sharing invokes the native menu in the tap stack, reuses a prepared path and blocks repeated taps', async () => {
+  let tapping = false, calls = 0, finish!: () => void, exports = 0;
+  const { page, toasts } = loadPage({
+    preparePreview: async () => ({ ...preview, prepareExport: async () => { exports++; return '/unexpected.png'; } }),
+    sharePreparedImage: (path: string) => {
+      assert.equal(tapping, true); assert.equal(page.data.busy, false);
+      assert.equal(path, preview.exportPath); calls++;
+      return new Promise<void>(resolve => { finish = resolve; });
+    },
+  }, { showShareImageMenu: () => {} });
+  await page.chooseChatFile(); assert.equal(page.data.canShareImage, true);
+  tapping = true; const sharing = page.shareCurrentImage(); tapping = false;
+  await page.shareCurrentImage(); assert.equal(calls, 1); assert.equal(page.data.busy, true);
+  finish(); await sharing;
+  assert.equal(page.data.busy, false); assert.equal(exports, 0);
+  assert.equal(toasts.length, 0, 'Opening a sharing menu must not claim that a message was sent');
+});
+
+test('image sharing follows the current RAW PNG mode, camera JPEG or existing native PNG without generating another image', async () => {
+  const paths: string[] = [];
+  const { page } = loadPage({ sharePreparedImage: async (path: string) => { paths.push(path); } }, { showShareImageMenu: () => {} });
+  page.setData({ hasFile: true, canShareImage: true, format: 'RAW', canSave: true });
+  page.rawOriginalPath = '/base.png'; page.rawAutoPath = '/auto.png'; page.rawJpegPath = '/camera.jpg';
+  page.exportPath = '/stale-previous-mode.png';
+  await page.shareCurrentImage();
+  page.setData({ rawAutoEnabled: true }); await page.shareCurrentImage();
+  page.setData({ rawJpegInline: true }); await page.shareCurrentImage();
+  page.nativePath = '/already-generated-native.png'; await page.shareCurrentImage();
+  assert.deepEqual(paths, ['/base.png', '/auto.png', '/camera.jpg', '/already-generated-native.png']);
+});
+
+test('image sharing hides unavailable capability, keeps cancellation quiet and isolates stale completion', async () => {
+  const unsupported = loadPage(); await unsupported.page.chooseChatFile();
+  assert.equal(unsupported.page.data.canShareImage, false);
+  for (const code of ['SHARE_CANCELLED', 'FILE_EXPIRED']) {
+    const { page, toasts } = loadPage({ sharePreparedImage: async () => { throw new QuickViewError(code, '分享未完成'); } },
+      { showShareImageMenu: () => {} });
+    await page.chooseChatFile(); await page.shareCurrentImage();
+    assert.equal(page.data.errorCode, code === 'SHARE_CANCELLED' ? '' : code);
+    assert.equal(toasts.length, code === 'SHARE_CANCELLED' ? 0 : 1);
+    assert.equal(page.data.canSave, true); assert.equal(page.data.busy, false);
+  }
+  let fail!: (error: Error) => void;
+  const { page, toasts } = loadPage({ sharePreparedImage: () => new Promise((_, reject) => { fail = reject; }) },
+    { showShareImageMenu: () => {} });
+  await page.chooseChatFile(); const sharing = page.shareCurrentImage();
+  page.backToHome(); await page.chooseChatFile(); const state = JSON.stringify(page.data);
+  fail(new QuickViewError('FILE_EXPIRED', 'old image')); await sharing;
+  assert.equal(JSON.stringify(page.data), state); assert.equal(toasts.length, 0);
 });
 
 test('sharing always points to the home page with a fixed cover, even during a file preview', () => {
@@ -1652,6 +1704,114 @@ test('both empty chat picker modes prompt for restart and show manual recovery o
   await page.chooseAlbum();
   assert.equal(page.data.canRestartPicker, false);
   assert.equal(page.data.errorMessage, 'empty result');
+});
+
+test('failed or unavailable read-error dialogs give immediate feedback and retain recovery actions', async () => {
+  for (const mode of ['failure', 'throw', 'unavailable']) {
+    const shape = 'source=chat-all;list=array;count=0;path=missing;tempFilePath=missing';
+    let restarts = 0, calls = 0;
+    const { page, toasts } = loadPage({ chooseDesignFile: async () => {
+      calls++;
+      throw Object.assign(new Error('empty picker'), { code: 'NO_FILE_EMPTY_LIST', pickerDiagnostic: shape });
+    } }, {
+      showModal: mode === 'unavailable' ? undefined : (options: WechatMiniprogram.ShowModalOption) => {
+        if (mode === 'throw') throw new Error('native modal unavailable');
+        options.fail?.({ errMsg: 'showModal:fail' });
+      },
+      restartMiniProgram: () => { restarts++; },
+    });
+    await page.chooseChatFile();
+    assert.equal(page.data.busy, false);
+    assert.equal(toasts.length, 1);
+    assert.match(toasts[0].title, /无法读取文件/);
+    assert.equal(page.data.canRestartPicker, true);
+    assert.equal(page.data.canRetryChatFile, true);
+    assert.equal(calls, 1); assert.equal(restarts, 0);
+    assert.equal(page.data.pickerDiagnostic, shape);
+  }
+});
+
+test('a read-error dialog failing in the background is offered once on return', async () => {
+  const { page, modals, toasts } = loadPage({ chooseDesignFile: async () => {
+    throw new QuickViewError('NO_FILE_PATH_MISSING', '微信未提供有效路径。');
+  } });
+  await page.chooseChatFile();
+  assert.equal(modals.length, 1);
+  page.onHide();
+  modals[0].fail?.({ errMsg: 'showModal:fail page hidden' });
+  assert.equal(toasts.length, 0);
+  page.onShow(); assert.equal(modals.length, 2);
+  page.onShow(); assert.equal(modals.length, 2);
+  modals[1].fail?.({ errMsg: 'showModal:fail' });
+  assert.equal(toasts.length, 1);
+});
+
+test('old read-error dialog callbacks cannot restart or notify over a new import or a closed page', async () => {
+  for (const action of ['new-import', 'home', 'unload']) {
+    let rejectPicker!: (error: Error) => void, finishPicker!: (file: typeof selected) => void;
+    let restarts = 0;
+    const { page, modals, toasts } = loadPage({ chooseDesignFile: () => new Promise((resolve, reject) => {
+      rejectPicker = reject; finishPicker = resolve;
+    }) }, { restartMiniProgram: () => { restarts++; } });
+    const first = page.chooseChatFile();
+    rejectPicker(Object.assign(new Error('empty picker'), { code: 'NO_FILE_EMPTY_LIST',
+      pickerDiagnostic: 'source=chat-all;list=array;count=0;path=missing;tempFilePath=missing' }));
+    await first;
+    const dialog = modals[0];
+    let next: Promise<void> | undefined;
+    if (action === 'new-import') next = page.chooseChatFile();
+    if (action === 'home') page.backToHome();
+    if (action === 'unload') page.onUnload();
+    dialog.fail?.({ errMsg: 'showModal:fail delayed' });
+    dialog.success?.({ confirm: true, cancel: false, content: '', errMsg: 'showModal:ok' });
+    assert.equal(restarts, 0); assert.equal(toasts.length, 0);
+    if (next) {
+      assert.equal(page.data.busy, true);
+      finishPicker(selected); await next;
+      assert.equal(page.data.previewPath, preview.previewPath);
+      assert.equal(page.data.errorMessage, '');
+    }
+  }
+});
+
+test('empty and pathless picker failures preserve the open image and its existing save result', async () => {
+  for (const code of ['NO_FILE_EMPTY_LIST', 'NO_FILE_PATH_MISSING']) {
+    let parses = 0, failPicker = false;
+    const { page, cleanups, saved, modals } = loadPage({
+      chooseDesignFile: async () => {
+        if (failPicker) throw Object.assign(new Error('picker failed'), { code });
+        return selected;
+      },
+      preparePreview: async () => { parses++; return { ...preview, exportSize: { width: 2, height: 3 } }; },
+    });
+    await page.chooseChatFile();
+    const cleanupCount = cleanups();
+    failPicker = true;
+    await page.chooseChatFile();
+    assert.equal(page.data.busy, false); assert.equal(page.data.hasFile, true);
+    assert.equal(page.data.previewPath, preview.previewPath);
+    assert.equal(page.exportPath, preview.exportPath);
+    assert.equal(parses, 1); assert.equal(cleanups(), cleanupCount);
+    assert.equal(modals.length, 1);
+    await page.saveOriginalImage();
+    assert.deepEqual(saved, [preview.exportPath]);
+  }
+});
+
+test('late picker failures after returning home or unloading do not display errors or start parsing', async () => {
+  for (const action of ['home', 'unload']) {
+    let rejectPicker!: (error: Error) => void, parses = 0;
+    const { page, modals, toasts } = loadPage({
+      chooseDesignFile: () => new Promise((_, reject) => { rejectPicker = reject; }),
+      preparePreview: async () => { parses++; return preview; },
+    });
+    const task = page.chooseChatFile();
+    if (action === 'home') page.backToHome(); else page.onUnload();
+    rejectPicker(Object.assign(new Error('late native failure'), { code: 'NO_FILE_EMPTY_LIST' }));
+    await task;
+    assert.equal(parses, 0); assert.equal(modals.length, 0); assert.equal(toasts.length, 0);
+    assert.equal(page.data.errorMessage, ''); assert.equal(page.data.previewPath, '');
+  }
 });
 
 test('picker structure is fully whitelisted and file-only retry is not offered for other import sources', () => {

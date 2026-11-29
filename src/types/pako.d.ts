@@ -3,6 +3,7 @@ declare module 'pako' {
     constructor(options?: { chunkSize?: number });
     err: number;
     ended: boolean;
+    strm: { avail_in: number; total_in: number };
     onData: (bytes: Uint8Array) => void;
     push(bytes: Uint8Array, finish?: boolean): boolean;
   }

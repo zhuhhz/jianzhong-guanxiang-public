@@ -21,15 +21,31 @@ test('chat PSD launch provides one local file and cannot interrupt import with a
   const material = { name: 'sample.PSD', path: 'wxfile://tmp_sample', size: 58, type: 'application/x-photoshop' };
   h.app.onShow({ scene: 1173, forwardMaterials: [material] });
   assert.equal(h.dialogs.length, 0);
-  assert.deepEqual({ ...h.app.takeChatPsd() }, { name: material.name, path: material.path, size: material.size, source: 'chat-open' });
-  assert.equal(h.app.takeChatPsd(), undefined);
+  assert.deepEqual({ ...h.app.takeChatFile() }, { name: material.name, path: material.path, size: material.size, source: 'chat-open' });
+  assert.equal(h.app.takeChatFile(), undefined);
   h.app.onShow({ scene: 1001, forwardMaterials: [material] });
-  assert.equal(h.app.takeChatPsd(), undefined);
+  assert.equal(h.app.takeChatFile(), undefined);
   h.app.onShow({ scene: 1173, query: { forwardMaterials: [material] } });
-  assert.equal(h.app.takeChatPsd(), 'unavailable');
+  assert.equal(h.app.takeChatFile(), 'unavailable');
   for (const invalid of [{ ...material, path: 'https://example.org/sample.psd' }, { ...material, name: 'sample.pdf' }]) {
     h.app.onShow({ scene: 1173, forwardMaterials: [invalid] });
-    assert.equal(h.app.takeChatPsd(), 'unavailable');
+    assert.equal(h.app.takeChatFile(), 'unavailable');
+  }
+});
+
+test('declared chat image types reuse the one-shot local import without exposing remote URLs', () => {
+  const h = appHarness(); h.app.onLaunch();
+  const config = JSON.parse(readFileSync('src/app.json', 'utf8'));
+  assert.deepEqual(config.supportedMaterials.map((item: { materialType: string }) => item.materialType),
+    ['application/x-photoshop', 'image/png', 'image/jpeg']);
+  for (const name of ['sample.PNG', 'sample.JPG', 'sample.jpeg', 'sample.psd']) {
+    h.app.onShow({ scene: 1173, forwardMaterials: [{ name, path: 'http://tmp/local_file', size: 10 }] });
+    assert.equal(h.app.takeChatFile().name, name);
+    assert.equal(h.app.takeChatFile(), undefined);
+  }
+  for (const path of ['https://example.org/a.png', 'data:image/png;base64,AA', 'file:///private/a.png']) {
+    h.app.onShow({ scene: 1173, forwardMaterials: [{ name: 'a.png', path, size: 10 }] });
+    assert.equal(h.app.takeChatFile(), 'unavailable');
   }
 });
 

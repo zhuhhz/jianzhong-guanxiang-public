@@ -5,8 +5,8 @@ import { basename, join, resolve, sep } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { afterEach, beforeEach, test } from 'node:test';
 import { runInNewContext } from 'node:vm';
-import { brotliDecompressSync } from 'node:zlib';
-import { chooseDesignFile, cleanupPreview, preparePreview, openAiDocument, sharePdfDocument, savePng, previewRawJpeg, saveRawJpeg, type ChosenFile } from '../src/platform/wechat';
+import { brotliDecompressSync, deflateSync } from 'node:zlib';
+import { chooseDesignFile, cleanupPreview, preparePreview, openAiDocument, sharePdfDocument, sharePreparedImage, savePng, previewRawJpeg, saveRawJpeg, type ChosenFile } from '../src/platform/wechat';
 import { LIMITS } from '../src/core/shared';
 import { parseSvg } from '../src/core/svg';
 import { largePhotoshopPaths, photoshopPrefix, resource, thumbnailColor, thumbnailData,
@@ -477,6 +477,64 @@ afterEach(async () => {
   rmSync(bridge.root, { recursive: true, force: true });
 });
 
+test('Node bridge: bounded ZIP composites reuse the real full-size PNG and unsupported CMYK retains only a verified thumbnail', async () => {
+  const prefix = photoshopPrefix(1, 3, 2, new Uint8Array()); prefix.writeUInt16BE(2, prefix.length - 2);
+  const planar = Buffer.from([10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180]);
+  const source = bridge.file('small-zip.psd', Buffer.concat([prefix, deflateSync(planar)]));
+  const result = await preparePreview(source, new NodeCanvas().native());
+  const png = PNG.sync.read(readFileSync(result.exportPath!));
+  assert.deepEqual([png.width, png.height], [3, 2]);
+  assert.deepEqual([...png.data.subarray(0, 8)], [10, 70, 130, 255, 20, 80, 140, 255]);
+  assert.equal(result.prepareNative, undefined, 'The full-size ZIP PNG must not enter the unsupported row exporter');
+  assert.equal(result.info.exportSupported, true);
+  const cmyk = photoshopPrefix(1, 64, 48, resource(1036, thumbnailData()));
+  cmyk.writeUInt16BE(4, 12); cmyk.writeUInt16BE(4, 24);
+  const original = Buffer.concat([cmyk, Buffer.alloc(64 * 48 * 4)]);
+  const cmykSource = bridge.file('small-cmyk.psd', original);
+  const readStart = bridge.reads.length;
+  const fallback = await preparePreview(cmykSource, new NodeCanvas().native());
+  assert.deepEqual(readFileSync(fallback.previewPath!), thumbnailJpeg);
+  assert.equal(fallback.exportPath, undefined); assert.equal(fallback.prepareNative, undefined);
+  assert.equal(fallback.info.exportSupported, false);
+  assert.match(fallback.info.warnings.join(' '), /低分辨率.*CMYK/);
+  assert.ok(bridge.reads.slice(readStart).every(read => read.length < original.length));
+  assert.deepEqual(readFileSync(cmykSource.path), original);
+});
+
+test('Node bridge image share holds the existing PNG through native completion and cleanup without file I/O before the menu', async () => {
+  const result = await preparePreview(bridge.fixture('photoshop/generated-raw.psd'), new NodeCanvas().native());
+  const bytes = readFileSync(result.exportPath!);
+  const menus: WechatMiniprogram.ShowShareImageMenuOption[] = [];
+  (wx as any).showShareImageMenu = (options: WechatMiniprogram.ShowShareImageMenuOption) => menus.push(options);
+  const reads = bridge.reads.length, writes = bridge.writes.length;
+  const sharing = sharePreparedImage(result.exportPath!, () => true);
+  assert.equal(menus.length, 1); assert.equal(menus[0].path, result.exportPath);
+  assert.equal(bridge.reads.length, reads); assert.equal(bridge.writes.length, writes);
+  await cleanupPreview(); assert.deepEqual(readFileSync(result.exportPath!), bytes);
+  menus[0].success?.({ errMsg: 'showShareImageMenu:ok' }); await sharing;
+  assert.equal(existsSync(result.exportPath!), false);
+  const count = menus.length;
+  await assert.rejects(sharePreparedImage('https://example.invalid/private.png', () => true), { code: 'INVALID_IMAGE_PATH' });
+  await assert.rejects(sharePreparedImage(result.exportPath!, () => false), { code: 'CANCELLED' });
+  assert.equal(menus.length, count);
+});
+
+test('Node bridge image sharing maps privacy, cancellation and native errors without losing an existing PNG', async () => {
+  const result = await preparePreview(bridge.fixture('photoshop/generated-raw.psd'), new NodeCanvas().native());
+  const failures: [WechatMiniprogram.GeneralCallbackResult & { errno?: number }, string][] = [
+    [{ errMsg: 'showShareImageMenu:fail cancel' }, 'SHARE_CANCELLED'],
+    [{ errMsg: 'showShareImageMenu:fail privacy cancel', errno: 104 }, 'PRIVACY_DENIED'],
+    [{ errMsg: 'showShareImageMenu:fail no such file' }, 'FILE_EXPIRED'],
+  ];
+  for (const [failure, expected] of failures) {
+    (wx as any).showShareImageMenu = (options: WechatMiniprogram.ShowShareImageMenuOption) => options.fail?.(failure);
+    await assert.rejects(sharePreparedImage(result.exportPath!, () => true), { code: expected });
+    assert.equal(existsSync(result.exportPath!), true);
+  }
+  (wx as any).showShareImageMenu = undefined;
+  await assert.rejects(sharePreparedImage(result.exportPath!, () => true), { code: 'API_UNAVAILABLE' });
+});
+
 test('Node bridge: disk stat overrides picker metadata and real PSD pixels reach Canvas and PNG', async () => {
   const source = bridge.fixture('photoshop/generated-raw.psd');
   const original = readFileSync(source.path);
@@ -494,6 +552,23 @@ test('Node bridge: disk stat overrides picker metadata and real PSD pixels reach
   assert.deepEqual([canvas.width, canvas.height], [1, 1]);
 });
 
+test('chat material images retain verified PNG/JPEG paths and bytes with no RAW or Canvas work', async () => {
+  for (const format of ['PNG', 'JPEG'] as const) {
+    const width = format === 'PNG' ? 2 : 64, height = format === 'PNG' ? 3 : 48;
+    const bytes = format === 'PNG' ? PNG.sync.write({ width, height, data: Buffer.alloc(width * height * 4, 255) }) : thumbnailJpeg;
+    const file = bridge.file(format === 'PNG' ? 'chat.PNG' : 'chat.JPG', bytes);
+    (wx as any).getImageInfo = (options: any) => options.success({ width, height, orientation: 'up', type: format.toLowerCase() });
+    const canvas = new NodeCanvas(), writes = bridge.writes.length;
+    const result = await preparePreview({ ...file, source: 'chat-open', size: 0 }, canvas.native());
+    assert.equal(result.info.format, format); assert.equal(result.originalImage, format);
+    assert.equal(result.previewPath, file.path); assert.equal(result.exportPath, file.path);
+    assert.equal(result.prepareNative, undefined); assert.equal(result.rawAutoPath, undefined);
+    assert.equal(canvas.createdImages, 0); assert.equal(bridge.writes.length, writes);
+    assert.doesNotMatch(result.info.warnings.join(' '), /原始 RAW 不可用/);
+    await cleanupPreview(); assert.deepEqual(readFileSync(file.path), bytes);
+  }
+});
+
 test('chat material opening uses the actual PSD bytes and rejects a JPEG named PSD', async () => {
   const source = bridge.fixture('photoshop/generated-raw.psd');
   const result = await preparePreview({ ...source, source: 'chat-open', size: 0 }, new NodeCanvas().native());
@@ -501,7 +576,7 @@ test('chat material opening uses the actual PSD bytes and rejects a JPEG named P
   assert.equal(result.info.filesize, statSync(source.path).size);
   assert.deepEqual([result.info.width, result.info.height], [3, 2]);
   const mislabeled = bridge.file('image.psd', thumbnailJpeg);
-  await assert.rejects(preparePreview({ ...mislabeled, source: 'chat-open' }, new NodeCanvas().native()), { code: 'INVALID_PHOTOSHOP' });
+  await assert.rejects(preparePreview({ ...mislabeled, source: 'chat-open' }, new NodeCanvas().native()), { code: 'INVALID_CHAT_FILE' });
 });
 
 for (const compression of [1, 5, 8]) {

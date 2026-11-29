@@ -240,9 +240,58 @@ for (const [name, source] of Object.entries(attacks)) {
   test(`rejects ${name}`, () => assert.throws(() => parseSvg(source), QuickViewError));
 }
 
-for (const body of ['<text>x</text>', '<defs/>', '<filter/>', '<mask/>', '<linearGradient/>', '<animate/>', '<svg/>']) {
+for (const body of ['<filter/>', '<mask/>', '<linearGradient/>', '<animate/>', '<svg/>']) {
   test(`explicit unsupported subset: ${body}`, () => assert.throws(() => parseSvg(wrap(body)), QuickViewError));
 }
+
+test('local linear and radial gradients survive serialization and animation frame sampling', () => {
+  const parsed = parseSvg(wrap('<defs><linearGradient id="sun" x2="100%" gradientTransform="rotate(10)">'
+    + '<stop offset="0%" stop-color="#fff"/><stop offset="100%" style="stop-color:#e90;stop-opacity:0.5"/></linearGradient>'
+    + '<radialGradient id="shade" gradientUnits="userSpaceOnUse" cx="50" cy="25" r="20"><stop offset="1" stop-color="blue"/></radialGradient></defs>'
+    + '<rect width="100" height="50" fill="url(#sun)" stroke="url(#shade)"><animate attributeName="x" from="0" to="10" dur="1s"/></rect>'));
+  assert.match(parsed.svg, /fill="url\(#sun\)"/);
+  assert.match(parsed.svg, /stop-color="#e90" stop-opacity="0.5"/);
+  assert.doesNotMatch(parsed.svg, /style=/);
+  assert.equal(parseSvg(parsed.svg).svg, parsed.svg);
+  const frame = parsed.animation!.frame(0.5);
+  assert.match(frame, /x="5"/); assert.match(frame, /<linearGradient/);
+  assert.equal(parseSvg(frame).svg, frame);
+});
+
+test('text and tspans escape XML, keep local font fallback visible and give inline styles precedence', () => {
+  const parsed = parseSvg(wrap('<g style="font-family:sans-serif; font-size:12px;fill:blue">'
+    + '<text x="50" y="20" text-anchor="middle" style="fill:red; font-weight:700" fill="green">鉴中 &amp; &lt;观象&gt;'
+    + '<tspan dx="2" dy="12" style="font-style:italic">SVG</tspan></text></g>'));
+  assert.match(parsed.svg, /鉴中 &amp; &lt;观象&gt;/);
+  assert.match(parsed.svg, /fill="red"/); assert.doesNotMatch(parsed.svg, /fill="green"|\sstyle=/);
+  assert.match(parsed.svg, /font-size="12"/); assert.match(parsed.svg, /<tspan dx="2" dy="12" font-style="italic">SVG<\/tspan>/);
+  assert.match(parsed.warnings.join(' '), /当前设备可用字体/);
+  assert.equal(parseSvg(parsed.svg).svg, parsed.svg);
+});
+
+test('static visibility and inline overrides preserve the effective paint without admitting stylesheets', () => {
+  const parsed = parseSvg(wrap('<g style="display:none"><rect width="10" height="10"/></g>'
+    + '<rect fill="url(#unused)" style="fill:red;visibility:visible" width="10" height="10"/>'));
+  assert.match(parsed.svg, /display="none"/); assert.match(parsed.svg, /visibility="visible"/);
+  assert.doesNotMatch(parsed.svg, /url\(#unused\)/);
+  assert.equal(parseSvg(parsed.svg).svg, parsed.svg);
+});
+
+test('gradient and inline-style additions do not admit remote resources, ambiguous IDs, scripts or unbounded text', () => {
+  const gradient = '<defs><linearGradient id="safe"><stop offset="0" stop-color="red"/></linearGradient></defs>';
+  for (const body of [
+    '<rect style="fill:url(https://example.invalid/a)"/>', '<rect style="fill:expression(alert(1))"/>',
+    '<rect style="background:url(https://example.invalid/a)"/>', '<rect style="--color:red;fill:var(--color)"/>',
+    '<text style="font-family:url(https://example.invalid/a)">a</text>', '<text onclick="a()">a</text>',
+    '<defs><linearGradient id="safe" href="https://example.invalid/g"/></defs>',
+    gradient + '<g id="safe"/>', '<rect fill="url(#missing)"/>', '<g id="shape"/><rect fill="url(#shape)"/>',
+    '<defs><linearGradient><stop offset="101%"/></linearGradient></defs>',
+    '<defs><linearGradient><stop offset="-1"/></linearGradient></defs>',
+    '<defs><rect/></defs>', '<stop offset="0"/>', '<tspan>a</tspan>',
+    '<text><animate attributeName="x" from="0" to="1" dur="1s"/></text>',
+    '<text>' + 'a'.repeat(16385) + '</text>', '<text font-size="-2">a</text>', '<text font-size="4097">a</text>',
+  ]) assert.throws(() => parseSvg(wrap(body)), QuickViewError, body.slice(0, 80));
+});
 
 test('bounds bytes, dimensions, depth, nodes, attributes, and path complexity', () => {
   const cases = [

@@ -20,11 +20,21 @@ const SHAPES: Record<string, string[]> = {
   polygon: ['points', 'pathLength'],
   title: [],
   desc: [],
+  defs: [],
+  linearGradient: ['x1', 'y1', 'x2', 'y2', 'gradientUnits', 'gradientTransform', 'spreadMethod'],
+  radialGradient: ['cx', 'cy', 'r', 'fx', 'fy', 'fr', 'gradientUnits', 'gradientTransform', 'spreadMethod'],
+  stop: ['offset', 'stop-color', 'stop-opacity'],
+  text: ['x', 'y', 'dx', 'dy', 'textLength', 'lengthAdjust'],
+  tspan: ['x', 'y', 'dx', 'dy', 'textLength', 'lengthAdjust'],
 };
 const COMMON = new Set(['id', 'transform', 'fill', 'color', 'fill-opacity', 'fill-rule', 'opacity',
   'stroke', 'stroke-width', 'stroke-opacity', 'stroke-linecap', 'stroke-linejoin',
-  'stroke-miterlimit', 'stroke-dasharray', 'stroke-dashoffset', 'vector-effect']);
-const NONNEGATIVE = new Set(['width', 'height', 'r', 'rx', 'ry', 'pathLength', 'stroke-width']);
+  'stroke-miterlimit', 'stroke-dasharray', 'stroke-dashoffset', 'vector-effect',
+  'font-family', 'font-size', 'font-weight', 'font-style', 'text-anchor', 'letter-spacing', 'word-spacing', 'dominant-baseline', 'display', 'visibility']);
+const NONNEGATIVE = new Set(['width', 'height', 'r', 'rx', 'ry', 'fr', 'pathLength', 'stroke-width', 'font-size', 'textLength']);
+const GRADIENTS = new Set(['linearGradient', 'radialGradient']);
+const STATIC_ONLY = new Set(['defs', 'linearGradient', 'radialGradient', 'stop', 'text', 'tspan']);
+const STYLE_PROPERTIES = new Set([...COMMON].filter(key => !['id', 'transform'].includes(key)).concat(['stop-color', 'stop-opacity']));
 const PATH_ARITY: Record<string, number> = { M: 2, L: 2, H: 1, V: 1, C: 6, S: 4, Q: 4, T: 2, A: 7, Z: 0 };
 
 export interface SvgPreview {
@@ -68,7 +78,9 @@ function length(value: string, allowPercent = false): string {
   return String(result);
 }
 
-function paint(value: string): string {
+function paint(value: string, localGradient = false): string {
+  const local = /^url\(#([A-Za-z_][A-Za-z0-9_.:-]{0,127})\)$/.exec(value);
+  if (local && localGradient) return value;
   if (/^#[\da-f]{3,4}$/i.test(value) || /^#[\da-f]{6}(?:[\da-f]{2})?$/i.test(value)
     || /^[a-z]{1,32}$/i.test(value)) return value;
   const match = /^(rgb|rgba|hsl|hsla)\(([^()]*)\)$/i.exec(value);
@@ -80,7 +92,20 @@ function paint(value: string): string {
       return value;
     }
   }
-  return reject('SVG 颜色仅支持纯色；不支持 CSS 或资源引用。');
+  return reject('SVG 颜色仅支持纯色和已定义的本地渐变；不支持外部资源。');
+}
+
+// Convert a bounded inline declaration list to the same validated SVG attributes.
+// There is no selector engine, stylesheet, URL loading or CSS expression evaluator.
+function inlineStyle(value: string): [string, string][] {
+  if (value.length > 4096) reject('SVG 内联样式过长。', 'SVG_LIMIT');
+  const declarations = value.split(';').filter(item => item.trim());
+  if (declarations.length > 32) reject('SVG 内联样式过于复杂。', 'SVG_LIMIT');
+  return declarations.map(item => {
+    const at = item.indexOf(':'), key = item.slice(0, at).trim().toLowerCase();
+    if (at < 1 || !STYLE_PROPERTIES.has(key)) reject('当前不支持此 SVG 内联样式属性。', 'SVG_UNSAFE');
+    return [key, item.slice(at + 1).trim().replace(/\s*!important\s*$/i, '')];
+  });
 }
 
 function transform(value: string): void {
@@ -152,6 +177,8 @@ export function parseSvg(text: string): SvgPreview {
   let complexity = 0;
   let namespace: string | undefined;
   let metadataLength = 0;
+  let textLength = 0;
+  const ids = new Map<string, string>(), references = new Set<string>();
   parser.on('error', () => reject('XML 格式无效，无法安全读取 SVG。', 'SVG_INVALID'));
   parser.on('doctype', () => reject('SVG 禁止 DOCTYPE 和自定义实体。', 'SVG_UNSAFE'));
   parser.on('processinginstruction', () => reject('SVG 禁止处理指令和外部样式表。', 'SVG_UNSAFE'));
@@ -163,7 +190,7 @@ export function parseSvg(text: string): SvgPreview {
     if (name === 'animate' || name === 'animateTransform') {
       const element = elements[elements.length - 1];
       if (root || tag.prefix || tag.uri !== namespace || !element
-        || stack[stack.length - 1] !== element.name || tracks.length >= 32) reject('SVG 动画结构或数量超出支持范围。');
+        || STATIC_ONLY.has(element.name) || stack[stack.length - 1] !== element.name || tracks.length >= 32) reject('SVG 动画结构或数量超出支持范围。');
       const attrs: Record<string, string> = Object.create(null);
       for (const attr of Object.values(tag.attributes)) {
         if (attr.prefix || attr.uri || attr.value.length > 65536) reject('SVG 动画属性无效。', 'SVG_UNSAFE');
@@ -183,8 +210,14 @@ export function parseSvg(text: string): SvgPreview {
       if (namespace !== '' && namespace !== SVG_NS) reject('SVG 命名空间无效。', 'SVG_UNSAFE');
       if ((parser.xmlDecl.version && parser.xmlDecl.version !== '1.0')
         || (parser.xmlDecl.encoding && !/^utf-?8$/i.test(parser.xmlDecl.encoding))) reject('SVG 仅支持 UTF-8 XML 1.0。');
-    } else if (name === 'svg' || !['svg', 'g'].includes(stack[stack.length - 1])) {
-      reject('SVG 元素嵌套不属于当前支持范围。');
+    } else {
+      const parent = stack[stack.length - 1];
+      const childAllowed = ['svg', 'g'].includes(parent) || parent === 'defs' && GRADIENTS.has(name)
+        || GRADIENTS.has(parent) && name === 'stop' || ['text', 'tspan'].includes(parent) && name === 'tspan';
+      if (name === 'svg' || !childAllowed || GRADIENTS.has(name) && parent !== 'defs'
+        || name === 'stop' && !GRADIENTS.has(parent) || name === 'tspan' && !['text', 'tspan'].includes(parent)) {
+        reject('SVG 元素嵌套不属于当前支持范围。');
+      }
     }
     if (tag.prefix || tag.uri !== namespace || !Object.prototype.hasOwnProperty.call(SHAPES, name)) {
       reject(`当前不支持 SVG 元素：${name}。`);
@@ -192,25 +225,47 @@ export function parseSvg(text: string): SvgPreview {
     const attrs: Record<string, string> = Object.create(null);
     const entries = Object.values(tag.attributes);
     if (entries.length > 48) reject('SVG 单个节点的属性数量超过上限。', 'SVG_LIMIT');
-    for (const attr of entries) {
+    const style = entries.find(attr => attr.local === 'style' && !attr.prefix && !attr.uri);
+    const expanded = entries.filter(attr => attr !== style);
+    if (style) for (const [key, value] of inlineStyle(style.value)) expanded.push({ name: key, local: key, value, prefix: '', uri: '' });
+    for (const attr of expanded) {
       if (attr.uri === XMLNS_NS) {
         if (attr.name !== 'xmlns' || attr.value !== SVG_NS) reject('SVG 禁止额外或重定义命名空间。', 'SVG_UNSAFE');
         continue;
       }
       const key = attr.local;
       const value = attr.value.trim();
-      if (attr.prefix || attr.uri || /^on/i.test(key) || key === 'href' || key === 'style') reject('SVG 禁止事件、CSS 和资源引用属性。', 'SVG_UNSAFE');
+      if (attr.prefix || attr.uri || /^on/i.test(key) || key === 'href' || key === 'style') reject('SVG 禁止事件和外部资源引用属性。', 'SVG_UNSAFE');
       if (!COMMON.has(key) && !SHAPES[name].includes(key)) reject(`当前不支持 SVG 属性：${key}。`);
       if (value.length > (key === 'd' || key === 'points' ? 65536 : 4096)) reject('SVG 属性过长。', 'SVG_LIMIT');
-      if (key === 'fill' || key === 'stroke' || key === 'color') attrs[key] = paint(value);
+      if (key === 'fill' || key === 'stroke') attrs[key] = paint(value, true);
+      else if (key === 'color' || key === 'stop-color') attrs[key] = paint(value);
       else if (key === 'd') { complexity += path(value); attrs[key] = value; }
       else if (key === 'points') {
         const coords = numbers(value);
         if (coords.length < 4 || coords.length % 2) reject('SVG 点坐标必须成对。', 'SVG_INVALID');
         complexity += coords.length;
         attrs[key] = coords.join(' ');
-      } else if (key === 'transform') { transform(value); attrs[key] = value; }
-      else if (key === 'viewBox') {
+      } else if (key === 'transform' || key === 'gradientTransform') { transform(value); attrs[key] = value; }
+      else if (key === 'gradientUnits' || key === 'spreadMethod' || key === 'text-anchor' || key === 'font-style' || key === 'display' || key === 'visibility'
+        || key === 'dominant-baseline' || key === 'lengthAdjust') {
+        const choices: Record<string, string[]> = { gradientUnits: ['objectBoundingBox', 'userSpaceOnUse'], spreadMethod: ['pad', 'reflect', 'repeat'],
+          'text-anchor': ['start', 'middle', 'end'], 'font-style': ['normal', 'italic', 'oblique'],
+          'dominant-baseline': ['auto', 'alphabetic', 'middle', 'central', 'hanging', 'text-before-edge', 'text-after-edge'], lengthAdjust: ['spacing', 'spacingAndGlyphs'],
+          display: ['inline', 'none'], visibility: ['visible', 'hidden', 'collapse'] };
+        if (!choices[key].includes(value)) reject('SVG 渐变或文字属性无效。', 'SVG_INVALID');
+        attrs[key] = value;
+      } else if (key === 'font-weight') {
+        if (!/^(?:normal|bold|bolder|lighter|[1-9]00)$/.test(value)) reject('SVG 字重无效。', 'SVG_INVALID');
+        attrs[key] = value;
+      } else if (key === 'font-family') {
+        if (!value || value.length > 256 || !/^[\p{L}\p{N}\s,_'"-]+$/u.test(value)) reject('SVG 仅支持本机字体名称。', 'SVG_UNSAFE');
+        attrs[key] = value;
+      } else if (key === 'offset') {
+        const n = number(value.endsWith('%') ? value.slice(0, -1) : value), max = value.endsWith('%') ? 100 : 1;
+        if (n < 0 || n > max) reject('SVG 渐变色标位置无效。', 'SVG_INVALID');
+        attrs[key] = value;
+      } else if (key === 'viewBox') {
         const box = numbers(value, 4);
         if (box.length !== 4 || box[2] <= 0 || box[3] <= 0) reject('SVG viewBox 无效。', 'SVG_INVALID');
         attrs[key] = box.join(' ');
@@ -232,11 +287,20 @@ export function parseSvg(text: string): SvgPreview {
         if (!choices[key].includes(value)) reject('SVG 绘制属性无效。', 'SVG_INVALID');
         attrs[key] = value;
       } else {
-        const normalized = length(value, root && (key === 'width' || key === 'height'));
+        const normalized = length(value, root && (key === 'width' || key === 'height') || GRADIENTS.has(name));
         if (NONNEGATIVE.has(key) && parseFloat(normalized) < 0) reject('SVG 尺寸不能为负数。', 'SVG_INVALID');
+        if (key === 'font-size' && Number(normalized) > LIMITS.side) reject('SVG 字号超过安全尺寸。', 'SVG_LIMIT');
         if (key === 'stroke-miterlimit' && Number(normalized) < 1) reject('SVG 斜接限制必须至少为 1。', 'SVG_INVALID');
         attrs[key] = normalized;
       }
+    }
+    for (const key of ['fill', 'stroke']) {
+      const local = /^url\(#(.+)\)$/.exec(attrs[key] || '');
+      if (local) references.add(local[1]);
+    }
+    if (attrs.id) {
+      if (ids.has(attrs.id)) reject('SVG 标识重复，无法确定本地渐变。', 'SVG_INVALID');
+      ids.set(attrs.id, name);
     }
     if (complexity > 50000) reject('SVG 总路径复杂度超过上限。', 'SVG_LIMIT');
     if (root) {
@@ -270,7 +334,11 @@ export function parseSvg(text: string): SvgPreview {
     output.push(`</${name}>`);
   });
   parser.on('text', value => {
-    if (['title', 'desc'].includes(stack[stack.length - 1])) {
+    if (['text', 'tspan'].includes(stack[stack.length - 1])) {
+      textLength += value.length;
+      if (textLength > 16384) reject('SVG 文字超过上限。', 'SVG_LIMIT');
+      output.push(escapeXml(value));
+    } else if (['title', 'desc'].includes(stack[stack.length - 1])) {
       metadataLength += value.length;
       if (metadataLength > 4096) reject('SVG 描述文字超过上限。', 'SVG_LIMIT');
       output.push(escapeXml(value));
@@ -278,6 +346,7 @@ export function parseSvg(text: string): SvgPreview {
   });
   parser.write(text).close();
   if (!nodes || !width || !height || stack.length) reject('SVG 文件为空或不完整。', 'SVG_INVALID');
+  for (const id of references) if (!GRADIENTS.has(ids.get(id) || '')) reject('SVG 引用了不存在或类型不符的本地渐变。', 'SVG_INVALID');
   const animation: SvgAnimation | undefined = tracks.length ? {
     duration: Math.max(...tracks.map(({ track }) => track.duration)),
     frame(seconds) {
@@ -294,5 +363,5 @@ export function parseSvg(text: string): SvgPreview {
     },
   } : undefined;
   return { kind: 'svg', format: 'SVG', width, height, svg: animation ? animation.frame(0) : output.join(''),
-    warnings: [], ...(animation ? { animation } : {}) };
+    warnings: textLength ? ['SVG 文字使用当前设备可用字体，排版可能与原稿不同。'] : [], ...(animation ? { animation } : {}) };
 }

@@ -1,4 +1,4 @@
-import { chooseDesignFile, preparePreview, openAiDocument, sharePdfDocument, savePng, saveNativePng, previewRawJpeg, saveRawJpeg, cleanupPreview, discardGeneratedPng, startSvgPlayback, type ChosenFile, type PhotoshopDetail, type PreparedPreview, type ImportSource } from '../../platform/wechat';
+import { chooseDesignFile, preparePreview, openAiDocument, sharePdfDocument, sharePreparedImage, savePng, saveNativePng, previewRawJpeg, saveRawJpeg, cleanupPreview, discardGeneratedPng, startSvgPlayback, type ChosenFile, type PhotoshopDetail, type PreparedPreview, type ImportSource } from '../../platform/wechat';
 import { LIMITS, QuickViewError } from '../../core/shared';
 import { photoshopViewport, rawPixelZoom, type ViewRect } from './photoshop-viewport';
 
@@ -95,6 +95,7 @@ Page({
     detailLoading: false,
     isDocument: false,
     canShareDocument: false,
+    canShareImage: false,
     canSave: false,
     previewAtOriginalSize: false,
     canNative: false,
@@ -299,15 +300,24 @@ Page({
     }
     this.pendingReadErrorJob = undefined;
     const canRestart = this.data.canRestartPicker;
+    const fail = () => {
+      if (this.disposed || jobId !== this.jobId || !this.data.errorMessage) return;
+      if (this.hidden) {
+        this.pendingReadErrorJob = jobId;
+        return;
+      }
+      wx.showToast({ title: '无法读取文件，请重试', icon: 'none' });
+    };
+    if (typeof wx.showModal !== 'function') return fail();
     try {
-      wx.showModal?.({ title: '无法读取文件', content: this.data.errorMessage,
+      wx.showModal({ title: '无法读取文件', content: this.data.errorMessage,
         showCancel: canRestart, cancelText: '稍后', confirmText: canRestart ? '重新进入' : '知道了',
         success: result => {
           if (canRestart && result.confirm && !this.hidden && jobId === this.jobId) this.restartAfterEmptyPicker();
         },
-        fail: () => {},
+        fail,
       });
-    } catch { /* Keep the error and its actions visible on the page if the dialog is unavailable. */ }
+    } catch { fail(); }
   },
 
   copyGitHubLink() {
@@ -399,21 +409,21 @@ Page({
   onShow() {
     this.hidden = false;
     this.updateScreenAwake();
-    const chatPsd = typeof getApp === 'function' && getApp<{ takeChatPsd?: () => ChosenFile | 'unavailable' | undefined }>().takeChatPsd?.();
-    if (chatPsd) {
-      if (this.data.busy) wx.showToast({ title: '请结束当前操作后重新打开 PSD', icon: 'none' });
-      else if (chatPsd === 'unavailable') {
-        this.reportError(new QuickViewError('CHAT_PSD_UNAVAILABLE', '微信未提供可读取的 PSD 文件，请在聊天中下载后重新打开。'));
+    const chatFile = typeof getApp === 'function' && getApp<{ takeChatFile?: () => ChosenFile | 'unavailable' | undefined }>().takeChatFile?.();
+    if (chatFile) {
+      if (this.data.busy) wx.showToast({ title: '请结束当前操作后重新打开文件', icon: 'none' });
+      else if (chatFile === 'unavailable') {
+        this.reportError(new QuickViewError('CHAT_FILE_UNAVAILABLE', '微信未提供可读取的 PSD、PNG 或 JPG 文件，请在聊天中下载后重新打开。'));
         this.showFileReadError();
       } else {
-        void this.chooseFile(chatPsd);
+        void this.chooseFile(chatFile);
         return;
       }
     }
     const pendingReadError = this.pendingReadErrorJob === this.jobId;
     this.pendingReadErrorJob = undefined;
     if (pendingReadError) this.showFileReadError();
-    else if (chatPsd !== 'unavailable') this.offerUpdate();
+    else if (chatFile !== 'unavailable') this.offerUpdate();
     this.publishZoom();
     this.scheduleDetail();
     this.fitPreviewFrame();
@@ -554,7 +564,7 @@ Page({
       this.previewFrame = undefined; this.frameVersion++;
       this.resetViewportZoom();
       await new Promise<void>(resolve => this.setData({ hasFile: true, previewBackSessions: [jobId], filename: file.name, filesize: file.size > 0 ? sizeLabel(file.size) : '',
-        format: '', dimensions: '', colorInfo: '', fileFacts: [], previewPath: '', stageStyle: '', originalImage: '', rawAutoAvailable: false, rawAutoEnabled: false, canRawJpeg: false, canViewRawJpeg: false, rawJpegSize: '', rawJpegInline: false, pixelPreview: false, viewportMounted: true, isDocument: false, canShareDocument: false,
+        format: '', dimensions: '', colorInfo: '', fileFacts: [], previewPath: '', stageStyle: '', originalImage: '', rawAutoAvailable: false, rawAutoEnabled: false, canRawJpeg: false, canViewRawJpeg: false, rawJpegSize: '', rawJpegInline: false, pixelPreview: false, viewportMounted: true, isDocument: false, canShareDocument: false, canShareImage: false,
         canSave: false, canPlaySvg: false, previewAtOriginalSize: false, exportMode: '', canNative: false, nativeState: 'IDLE', nativeProgress: 0,
         warnings: [], importantWarnings: [], previewDetailsOpen: false, previewToolsOpen: false, memoryNotice: '', busyText: '正在本地解析…', busyHint: '正在生成设计稿预览',
         zoom: 1, zoomCommand: 1, zoomLabel: '100%' }, () => wx.nextTick(resolve)));
@@ -625,6 +635,7 @@ Page({
         canViewRawJpeg: !!preview.rawJpeg && typeof wx.previewImage === 'function' && wx.canIUse('previewImage'),
         rawJpegSize: preview.rawJpeg ? `${preview.rawJpeg.width} × ${preview.rawJpeg.height} px` : '',
         canShareDocument: !!preview.documentPath && typeof wx.shareFileMessage === 'function' && wx.canIUse('shareFileMessage'),
+        canShareImage: !preview.documentPath && typeof wx.showShareImageMenu === 'function' && wx.canIUse('showShareImageMenu'),
         zoomMax: preview.detail ? 64 : 6,
         canSave: info.exportSupported && !!preview.exportPath && (info.format !== 'RAW' || !!preview.exportSize && canSaveToAlbum),
         warnings: info.warnings, importantWarnings: previewRisks(info.warnings),
@@ -805,7 +816,7 @@ Page({
     this.rawExpiredPngModes = undefined;
     this.pixelSource = undefined;
     this.setData({ hasFile: false, previewBackSessions: [], rawAutoAvailable: false, rawAutoEnabled: false, busy: false, busyText: '', busyHint: '', exportMode: '', filename: '', filesize: '',
-      format: '', dimensions: '', colorInfo: '', fileFacts: [], previewPath: '', stageStyle: '', originalImage: '', canRawJpeg: false, canViewRawJpeg: false, rawJpegSize: '', rawJpegInline: false, pixelPreview: false, viewportMounted: true, isDocument: false, canShareDocument: false,
+      format: '', dimensions: '', colorInfo: '', fileFacts: [], previewPath: '', stageStyle: '', originalImage: '', canRawJpeg: false, canViewRawJpeg: false, rawJpegSize: '', rawJpegInline: false, pixelPreview: false, viewportMounted: true, isDocument: false, canShareDocument: false, canShareImage: false,
       canSave: false, canPlaySvg: false, previewAtOriginalSize: false, canNative: false, nativeState: 'IDLE', nativeProgress: 0,
       errorMessage: '', errorCode: '', pickerDiagnostic: '', canRetryChatFile: false, canRestartPicker: false, memoryNotice: '', warnings: [], importantWarnings: [], previewDetailsOpen: false, previewToolsOpen: false,
       zoom: 1, zoomCommand: 1, zoomLabel: '100%' });
@@ -906,6 +917,27 @@ Page({
     try { await openAiDocument(this.documentPath); }
     catch (error) { if (!this.disposed && jobId === this.jobId) this.reportError(error); }
     finally { if (!this.disposed && jobId === this.jobId) this.setData({ busy: false, busyText: '' }); }
+  },
+
+  async shareCurrentImage() {
+    if (this.data.busy || this.disposed || this.hidden || !this.data.hasFile || !this.data.canShareImage) return;
+    const raw = this.data.format === 'RAW';
+    const path = this.nativePath || (raw
+      ? this.data.rawJpegInline ? this.rawJpegPath : (this.data.rawAutoEnabled ? this.rawAutoPath : this.rawOriginalPath) || (this.data.canRawJpeg ? this.rawJpegPath : '')
+      : this.data.canSave ? this.exportPath : '');
+    if (!path) return;
+    const jobId = this.jobId, current = () => !this.disposed && jobId === this.jobId;
+    this.resetPreviewTap();
+    try {
+      const sharing = sharePreparedImage(path, current);
+      this.setData({ busy: true, busyText: '正在打开图片分享…', previewToolsOpen: false, errorMessage: '', errorCode: '' });
+      await sharing;
+    } catch (error) {
+      if (current() && !['SHARE_CANCELLED', 'CANCELLED'].includes(errorCode(error))) {
+        this.reportError(error);
+        wx.showToast({ title: '图片分享失败，请重试', icon: 'none' });
+      }
+    } finally { if (current()) this.setData({ busy: false, busyText: '' }); }
   },
 
   async shareDocument() {

@@ -6,7 +6,7 @@ App({
   updateReady: false,
   updatePrompted: false,
   foreground: false,
-  pendingChatPsd: undefined as ChosenFile | 'unavailable' | undefined,
+  pendingChatFile: undefined as ChosenFile | 'unavailable' | undefined,
 
   onLaunch() {
     if (typeof wx.getUpdateManager !== 'function') return;
@@ -21,30 +21,30 @@ App({
 
   onShow(options?: WechatMiniprogram.App.LaunchShowOption) {
     this.foreground = true;
-    this.pendingChatPsd = undefined;
+    this.pendingChatFile = undefined;
     if (options?.scene === 1173) {
       const material = options.forwardMaterials?.[0];
       const name = typeof material?.name === 'string' ? material.name.split(/[\\/]/).pop() : undefined;
       const path = material?.path;
       // The chat material callback may also carry URLs. Only use WeChat local file handles.
-      if (name && /\.psd$/i.test(name) && typeof path === 'string' && /^(?:wxfile:\/\/|http:\/\/tmp\/)\S/.test(path)) {
+      if (name && /\.(?:psd|png|jpe?g)$/i.test(name) && typeof path === 'string' && /^(?:wxfile:\/\/|http:\/\/tmp\/)\S/.test(path)) {
         const size = Number.isSafeInteger(material.size) && material.size > 0 ? material.size : 0;
-        this.pendingChatPsd = { name, path, size, source: 'chat-open' };
-      } else this.pendingChatPsd = 'unavailable';
+        this.pendingChatFile = { name, path, size, source: 'chat-open' };
+      } else this.pendingChatFile = 'unavailable';
     }
     this.offerUpdate();
   },
   onHide() { this.foreground = false; },
   onError() { this.globalData.runtimeError = true; },
 
-  takeChatPsd() {
-    const file = this.pendingChatPsd;
-    this.pendingChatPsd = undefined;
+  takeChatFile() {
+    const file = this.pendingChatFile;
+    this.pendingChatFile = undefined;
     return file;
   },
 
   canApplyUpdate() {
-    if (!this.foreground || this.pendingChatPsd) return false;
+    if (!this.foreground || this.pendingChatFile) return false;
     const pages = getCurrentPages(), page = pages[pages.length - 1];
     return !!page && !page.data.hasFile && !page.data.busy && !page.prepareTask && !page.exportTask
       && !page.nativeTask && !page.detailTask && !page.memoryRecovery;

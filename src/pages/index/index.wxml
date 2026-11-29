@@ -36,7 +36,7 @@
       <view>PSD／PSB：支持部分 RGB 合成图，大图可按需查看局部。RGB16 仅支持受支持的 PSD Raw。原尺寸 PNG 不保留图层和 16 位数据；PSB、透明合成图及其他压缩方式的兼容范围有限。</view>
       <view>TIFF：仅查看第一页，受支持文件可保存原尺寸 8 位 PNG；压缩 TIFF 不超过 32 MiB，并受图像和内存预算限制。</view>
       <view>AI：不超过 32 MiB，须包含 PDF 兼容内容，可用微信查看或主动转发 PDF。</view>
-      <view>SVG：不超过 1 MiB；支持基础旋转、位移、缩放、数值和结构一致的路径动画。播放需当前微信可将 SVG 绘制到 Canvas，PNG 保存第一帧。预览单边不超过 4096 px，总像素不超过 4,194,304，原尺寸 PNG 单边不超过 1365 px。</view>
+      <view>SVG：不超过 1 MiB；支持本地渐变、文字、简单内联样式，以及基础旋转、位移、缩放、数值和结构一致的路径动画。文字字体依设备而定。播放需当前微信可将 SVG 绘制到 Canvas，PNG 保存第一帧。预览单边不超过 4096 px，总像素不超过 4,194,304，原尺寸 PNG 单边不超过 1365 px。</view>
       <view>32 MiB 是 PSD／PSB 完整解码预算；大图预览另按文件布局判断。导出期间请保持小程序在前台，失败后可重试。</view>
     </view>
   </view>
@@ -92,6 +92,7 @@
           <button wx:if="{{rawAutoAvailable}}" class="fit-button" bindtap="toggleRawAuto" disabled="{{busy}}" aria-pressed="{{rawAutoEnabled}}">{{rawJpegInline ? '优化概览' : rawAutoEnabled ? '优化已开' : '优化已关'}}</button>
           <button wx:if="{{canRawPixels}}" class="fit-button" bindtap="viewRawPixels" disabled="{{busy}}" aria-label="放大查看实际传感器原像素局部">原像素</button>
           <button wx:if="{{canViewRawJpeg}}" class="fit-button" bindtap="viewCameraJpeg" disabled="{{busy}}" aria-label="全屏查看相机 JPEG">相机 JPG</button>
+          <button wx:if="{{canShareImage && (canSave || canRawJpeg || nativeState === 'READY')}}" class="fit-button" bindtap="shareCurrentImage" disabled="{{busy}}" aria-label="分享已生成的图片，未生成原尺寸 PNG 时使用现有预览">分享图片</button>
           <button class="fit-button" bindtap="cyclePreviewBackground" aria-label="切换预览背景，不改变保存图片">背景：{{previewBackground === 'checker' ? '棋盘' : previewBackground === 'white' ? '白' : '黑'}}</button>
           <button class="reset-button" bindtap="fitToScreen">重置</button>
         </view>
