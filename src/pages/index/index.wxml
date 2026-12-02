@@ -1,5 +1,5 @@
-<view class="page theme-{{theme}} {{hasFile ? 'page-preview' : ''}}">
-  <view wx:if="{{!hasFile}}" class="home">
+<view class="page theme-{{theme}} {{hasFile ? 'page-preview' : selectionGridOpen ? 'page-grid' : ''}}">
+  <view wx:if="{{!hasFile && !selectionGridOpen}}" class="home">
     <view class="home-topbar">
       <view class="home-brand">
         <view class="wordmark">DESIGN FILE PREVIEW</view>
@@ -20,18 +20,7 @@
       <button wx:if="{{canCopyDiagnostic}}" class="diagnostic-button" bindtap="copyDiagnostic">复制诊断信息</button>
     </view>
 
-    <view wx:if="{{selectedCount}}" class="selected-list">
-      <view class="selected-heading"><text>已选 {{selectedCount}} / 9</text><button bindtap="clearSelected" disabled="{{busy}}">清空列表</button></view>
-      <input class="selected-search" value="{{selectedQuery}}" bindinput="searchSelection" maxlength="200" placeholder="搜索已选文件名" aria-label="搜索已选文件名" />
-      <scroll-view class="selected-filters" scroll-x="{{true}}"><button wx:for="{{selectedCategories}}" wx:key="*this" data-category="{{item}}" bindtap="filterSelection" class="{{selectedCategory === item ? 'selected-filter-active' : ''}}">{{item}}</button></scroll-view>
-      <view wx:if="{{selectionNotice}}" class="selected-note" role="status">{{selectionNotice}}</view>
-      <view wx:if="{{!visibleItems.length}}" class="selected-note">没有匹配的已选文件</view>
-      <view wx:for="{{visibleItems}}" wx:key="id" class="selected-row">
-        <button class="selected-open" data-id="{{item.id}}" bindtap="openSelectedTap" disabled="{{selectionBusy}}"><text class="selected-name">{{item.name}}</text><text class="selected-note">{{item.category}} · {{item.source === 'album' ? '相册' : item.source === 'chat-open' ? '聊天直开' : '微信聊天'}} · {{item.size > 0 ? item.size + ' 字节' : '大小待核验'}} · {{item.status}}</text><text wx:if="{{item.error}}" class="selected-note">{{item.error}}</text></button>
-        <button data-id="{{item.id}}" bindtap="removeSelected" disabled="{{busy}}" aria-label="移除 {{item.name}}">移除</button>
-      </view>
-      <view class="selected-note">按名称暂分类，打开后核验实际格式；一次只解析一项。</view>
-    </view>
+    <button wx:if="{{selectedCount}}" class="selection-resume" bindtap="showSelectionGrid" disabled="{{busy}}">查看已选文件 · {{selectedCount}} / 9 ›</button>
     <view class="formats">
       <view class="format-row"><text class="format-tag">RAW</text><text class="format-description">相机高清 JPEG · 传感器 PNG（受限）</text></view>
       <view class="format-row"><text class="format-tag">PSD</text><text class="format-description">局部高清 · 原尺寸 PNG 保存（受限）</text></view>
@@ -53,15 +42,61 @@
     </view>
   </view>
 
+  <view wx:elif="{{!hasFile && selectionGridOpen}}" class="selection-page">
+    <view class="selection-header">
+      <button size="mini" class="selection-back" bindtap="closeSelectionGrid" disabled="{{busy}}" aria-label="返回首页，保留已选文件">‹</button>
+      <view class="selection-heading"><text class="selection-title">已选择文件</text><text class="selection-count">{{selectedCount}} / 9</text></view>
+      <button size="mini" class="selection-theme" bindtap="openThemePicker" aria-label="选择界面主题">主题</button>
+    </view>
+    <view class="selection-controls">
+      <button size="mini" class="selection-control {{selectionPanel === 'search' || selectedQuery ? 'selection-control-active' : ''}}" data-panel="search" bindtap="toggleSelectionPanel" disabled="{{busy}}" aria-expanded="{{selectionPanel === 'search'}}"><view class="selection-search-icon" aria-hidden="true"></view><text>搜索</text></button>
+      <button size="mini" class="selection-control {{selectionPanel === 'filter' || selectedCategory !== '全部' ? 'selection-control-active' : ''}}" data-panel="filter" bindtap="toggleSelectionPanel" disabled="{{busy}}" aria-expanded="{{selectionPanel === 'filter'}}"><view class="selection-filter-icon" aria-hidden="true"></view><text>筛选</text></button>
+      <button size="mini" class="selection-control selection-delete" data-panel="manage" bindtap="toggleSelectionPanel" disabled="{{busy}}" aria-pressed="{{selectionPanel === 'manage'}}"><text>{{selectionPanel === 'manage' ? '完成' : '删除'}}</text></button>
+      <button size="mini" wx:if="{{selectionPanel === 'manage'}}" class="selection-control selection-delete selection-clear" bindtap="clearSelected" disabled="{{busy}}">清空列表</button>
+      <text class="selection-match-count">{{visibleItems.length}} 项{{selectedQuery || selectedCategory !== '全部' ? '匹配' : ''}}</text>
+    </view>
+    <view class="selection-panel" wx:if="{{selectionPanel && selectionPanel !== 'manage'}}">
+      <input wx:if="{{selectionPanel === 'search'}}" class="selected-search" value="{{selectedQuery}}" bindinput="searchSelection" maxlength="200" placeholder="搜索已选文件名" aria-label="搜索已选文件名" />
+      <scroll-view wx:else class="selected-filters" scroll-x="{{true}}"><button size="mini" wx:for="{{selectedCategories}}" wx:key="*this" data-category="{{item}}" bindtap="filterSelection" class="{{selectedCategory === item ? 'selected-filter-active' : ''}}">{{item}}</button></scroll-view>
+    </view>
+    <scroll-view class="selection-scroll" scroll-y="{{true}}">
+      <view wx:if="{{selectionNotice}}" class="selected-note" role="status">{{selectionNotice}}</view>
+      <view wx:if="{{errorMessage}}" class="notice error" role="alert">
+        <text>{{errorMessage}}</text>
+        <button wx:if="{{canRestartPicker}}" class="diagnostic-button" bindtap="restartAfterEmptyPicker" disabled="{{busy}}">重新进入小程序</button>
+        <button wx:if="{{canRetryChatFile && (errorCode === 'NO_FILE_EMPTY_LIST' || errorCode === 'NO_FILE_PATH_MISSING')}}" class="diagnostic-button" bindtap="retryChatFile" disabled="{{busy}}">改用聊天文件模式</button>
+        <button wx:if="{{canCopyDiagnostic}}" class="diagnostic-button" bindtap="copyDiagnostic">复制诊断信息</button>
+      </view>
+      <view wx:if="{{!visibleItems.length}}" class="selection-empty">没有匹配的已选文件<text>可调整搜索或格式筛选</text></view>
+      <view class="selection-grid">
+        <view wx:for="{{visibleItems}}" wx:key="id" class="selection-cell">
+          <button size="mini" class="selection-open" data-id="{{item.id}}" bindtap="openSelectedTap" bindlongpress="showSelectedInfo" disabled="{{busy || selectionBusy}}" aria-label="{{item.name}}，{{item.status}}，点击预览，长按查看详情">
+            <view class="selection-card">
+              <image wx:if="{{item.thumbnailPath}}" class="selection-thumbnail" src="{{item.thumbnailPath}}" data-id="{{item.id}}" data-path="{{item.thumbnailPath}}" mode="aspectFit" lazy-load binderror="onSelectionThumbnailError" show-menu-by-longpress="{{false}}" />
+              <view wx:else class="selection-placeholder"><view class="selection-file-icon" aria-hidden="true"></view><text>{{item.formatLabel}}</text></view>
+              <text wx:if="{{item.status !== '待预览'}}" class="selection-status {{item.status === '打开失败' ? 'selection-status-error' : ''}}">{{item.status === '打开失败' ? '失败' : item.status === '正在打开' ? '打开中' : '已查看'}}</text>
+            </view>
+            <text class="selected-name">{{item.name}}</text>
+          </button>
+          <button size="mini" wx:if="{{selectionPanel === 'manage'}}" class="selection-remove" data-id="{{item.id}}" catchtap="removeSelected" disabled="{{busy}}" aria-label="移除 {{item.name}}"><text>×</text></button>
+        </view>
+      </view>
+    </scroll-view>
+    <view class="selection-footer">
+      <view class="selection-footer-note"><text class="selected-note">{{busy ? busyText : selectionPanel === 'manage' ? '点击文件角标删除' : selectedCount >= 9 ? '已满 9 项，请先删除' : '长按查看详情 · 一次只打开一项'}}</text></view>
+      <view class="selection-add"><button size="mini" class="primary" bindtap="chooseChatFile" disabled="{{busy || selectedCount >= 9}}">添加文件</button><button size="mini" bindtap="chooseAlbum" disabled="{{busy || selectedCount >= 9}}">添加照片</button></view>
+    </view>
+  </view>
+
   <view wx:else class="preview-page">
     <view class="preview-header">
-      <button class="back-button" bindtap="backToHome" aria-label="返回首页并取消本地加载"><text class="back-arrow">‹</text></button>
+      <button class="back-button" bindtap="backToHome" aria-label="{{selectionGridOpen || selectedCount > 1 ? '返回文件网格并取消本地加载' : '返回首页并取消本地加载'}}"><text class="back-arrow">‹</text></button>
       <button class="file-info" bindtap="togglePreviewDetails" aria-label="查看完整文件名和详情" aria-expanded="{{previewDetailsOpen}}">
         <view class="filename-row"><text wx:if="{{format}}" class="file-format">{{format}}</text><text class="filename">{{filename}}</text><text class="file-details-label">详情⌄</text></view>
         <view class="file-meta"><text wx:if="{{dimensions}}">{{dimensions}} · </text><text>{{filesize}}</text></view>
       </button>
     </view>
-    <view class="selected-navigation"><button bindtap="previousSelected" disabled="{{!!exportMode || selectionBusy || activePosition <= 1}}">上一项</button><text>{{activePosition}} / {{selectedCount}}</text><button bindtap="nextSelected" disabled="{{!!exportMode || selectionBusy || activePosition >= selectedCount}}">下一项</button><button bindtap="backToHome">文件列表</button></view>
+    <view wx:if="{{selectedCount > 1}}" class="selected-navigation"><button size="mini" bindtap="previousSelected" disabled="{{!!exportMode || selectionBusy || activePosition <= 1}}">上一项</button><text class="selected-position">{{activePosition}} / {{selectedCount}}</text><button size="mini" bindtap="nextSelected" disabled="{{!!exportMode || selectionBusy || activePosition >= selectedCount}}">下一项</button><button size="mini" bindtap="backToHome">文件列表</button></view>
     <view class="preview-body">
     <view class="stage preview-background-{{previewBackground}} {{isDocument ? 'document-stage' : ''}}" style="{{stageStyle}}">
       <movable-area wx:if="{{previewPath}}" class="preview-area" scale-area>
@@ -176,9 +211,7 @@
       <button class="theme-option {{theme === 'night' ? 'theme-option-selected' : ''}}" data-theme="night" bindtap="selectTheme" aria-label="夜墨{{theme === 'night' ? '，已选中' : ''}}"><view class="theme-swatch swatch-night"><view class="theme-swatch-accent"></view></view><text class="theme-option-name">夜墨</text><text class="theme-selected">{{theme === 'night' ? '已选' : ''}}</text></button>
     </view>
   </view>
-  <!-- Native return layer only; do not reparent the image or Canvas surfaces. -->
-  <block wx:if="{{canGuardPreview}}">
-    <page-container wx:for="{{previewBackSessions}}" wx:key="*this" data-session="{{item}}" show="{{hasFile}}" overlay="{{false}}" duration="{{0}}" custom-style="height:0;min-height:0;padding:0;overflow:hidden;background:transparent;" bindbeforeleave="onPreviewBack" />
-  </block>
+  <!-- The native SDK permits one container per Page. Keep it mounted across visual levels. -->
+  <page-container wx:if="{{canGuardPreview}}" show="{{backGuardOpen}}" overlay="{{false}}" duration="{{0}}" close-on-slide-down="{{false}}" custom-style="height:0;min-height:0;padding:0;overflow:hidden;background:transparent;" bindbeforeleave="onNativeBackBeforeLeave" bindafterleave="onNativeBackAfterLeave" />
   <canvas type="2d" id="renderCanvas" class="render-canvas"></canvas>
 </view>

@@ -150,7 +150,8 @@ test('image sharing hides unavailable capability, keeps cancellation quiet and i
   const { page, toasts } = loadPage({ sharePreparedImage: () => new Promise((_, reject) => { fail = reject; }) },
     { showShareImageMenu: () => {} });
   await page.chooseChatFile(); const sharing = page.shareCurrentImage();
-  page.backToHome(); await page.chooseChatFile(); const state = JSON.stringify(page.data);
+  page.backToHome(); await page.chooseChatFile();
+  await page.openSelected(page.data.selectedItems[1].id); const state = JSON.stringify(page.data);
   fail(new QuickViewError('FILE_EXPIRED', 'old image')); await sharing;
   assert.equal(JSON.stringify(page.data), state); assert.equal(toasts.length, 0);
 });
@@ -928,8 +929,10 @@ test('a cancelled direct import cannot block the next file while the old prepare
   const first = page.chooseChatFile(); await waitFor(() => preparations === 1, 'First import preparation');
   page.backToHome(); const second = page.chooseChatFile();
   await waitFor(() => picks === 2, 'A cancelled preparation must not block the next picker');
+  await second; assert.equal(page.data.selectionGridOpen, true);
+  const opening = page.openSelected(page.data.selectedItems[1].id);
   assert.equal(preparations, 1);
-  finish(preview); await Promise.all([first, second]);
+  finish(preview); await Promise.all([first, opening]);
   assert.equal(preparations, 2); assert.equal(page.data.busy, false);
 });
 
@@ -944,7 +947,9 @@ test('a native viewport query that never calls back cannot block selecting the n
   };
   page.onScale({ detail: { scale: 2, x: 0, y: 0 } }); clearTimeout(page.detailTimer); page.refreshDetail();
   const waiting = page.detailTask; assert.equal(typeof late, 'function');
-  page.backToHome(); const second = page.chooseChatFile();
+  page.backToHome(); await page.chooseChatFile();
+  assert.equal(page.data.selectionGridOpen, true);
+  const second = page.openSelected(page.data.selectedItems[1].id);
   await waitFor(() => page.data.hasFile && !page.data.busy, 'Old bounds query must be cancellable when its view is gone');
   await Promise.all([waiting, second]);
   late([{ left: 0, top: 0, width: 300, height: 200 }, { left: 0, top: 0, width: 600, height: 400 }]);
@@ -2223,13 +2228,14 @@ test('rotation refreshes tiny Canvas aspect fit and ignores an older image load'
 
 
 test('batch selection uses one shared capacity across chat and album without eager decoding', async () => {
-  for (const count of [1, 5, 9]) {
+  for (const count of [1, 2, 5, 9]) {
     let parses = 0; const requests: [string, number][] = [];
     const { page } = loadPage({ chooseDesignFiles: async (source: string, remaining: number) => {
       requests.push([source, remaining]); return { files: Array.from({ length: count }, (_, i) => ({ ...selected, path: '/chat/' + i, name: i + '.psd', source })), rejected: 0, overflow: 0 };
     }, preparePreview: async () => { parses++; return preview; } });
     await page.chooseChatFile();
     assert.equal(page.data.selectedCount, count); assert.equal(parses, count === 1 ? 1 : 0);
+    assert.equal(page.data.selectionGridOpen, count > 1); assert.equal(page.data.hasFile, count === 1);
     assert.deepEqual(requests, [['chat-all', 9]]);
     if (count === 9) { await page.chooseAlbum(); assert.equal(requests.length, 1); }
   }
@@ -2241,6 +2247,7 @@ test('batch selection uses one shared capacity across chat and album without eag
   await page.chooseChatFile(); await page.chooseAlbum();
   assert.deepEqual(requests, [9, 4]); assert.equal(page.data.selectedCount, 9);
   assert.equal(page.data.selectedItems[5].source, 'album'); assert.equal(page.data.hasFile, false);
+  assert.equal(page.data.selectionGridOpen, true);
 });
 
 test('batch cancellation and excess responses keep existing items and surface skipped entries', async () => {
@@ -2321,4 +2328,165 @@ test('expired queue preview becomes failed and old clear confirmation cannot rem
   await page.openSelected(id);
   clear.success?.({ confirm: true, cancel: false, content: '', errMsg: 'ok' });
   assert.equal(page.data.selectedCount, 1); assert.equal(page.data.hasFile, true);
+});
+
+test('a second single selection enters the grid with both sources and does not parse the new item', async () => {
+  let parses = 0; const counts: number[] = [];
+  const { page } = loadPage({ chooseDesignFiles: async (source: string, count: number) => {
+    counts.push(count); return { files: [{ ...selected, path: '/' + source + '/photo.jpg', name: source + '.jpg', source }], rejected: 0, overflow: 0 };
+  }, preparePreview: async () => { parses++; return preview; } });
+  await page.chooseChatFile();
+  assert.equal(page.data.hasFile, true); assert.equal(page.data.selectionGridOpen, false);
+  const first = page.data.activeItemId;
+  page.backToHome(); assert.equal(page.data.selectionGridOpen, false);
+  await page.chooseAlbum();
+  assert.deepEqual(counts, [9, 8]); assert.equal(parses, 1);
+  assert.equal(page.data.selectedCount, 2); assert.equal(page.data.selectedItems[0].id, first);
+  assert.equal(page.data.selectedItems[1].source, 'album'); assert.equal(page.data.selectedItems[1].status, '待预览');
+  assert.equal(page.data.selectionGridOpen, true); assert.equal(page.data.hasFile, false);
+});
+
+test('grid previews return with filters and order intact and removing to one item never opens it automatically', async () => {
+  let parses = 0;
+  const { page } = loadPage({ chooseDesignFiles: async () => ({ files: [selected, { ...selected, path: '/b', name: 'B.tif' }, { ...selected, path: '/c', name: 'C.arw' }], rejected: 0, overflow: 0 }),
+    preparePreview: async () => { parses++; return preview; } });
+  await page.chooseChatFile(); const ids = page.data.selectedItems.map((item: selectedFiles.SelectedItem) => item.id);
+  page.searchSelection({ detail: { value: 'design' } });
+  await page.openSelectedTap({ currentTarget: { dataset: { id: ids[0] } } });
+  assert.equal(page.data.hasFile, true); assert.equal(parses, 1);
+  await page.nextSelected(); assert.equal(page.data.activeItemId, ids[1]);
+  assert.equal(page.data.visibleItems.length, 1, 'Navigation uses the full queue despite the active filename search');
+  await page.nextSelected(); assert.equal(page.data.activeItemId, ids[2]);
+  assert.equal(page.data.selectedItems[2].status, '已成功预览', 'A RAW placeholder is still directly openable');
+  await page.previousSelected(); assert.equal(page.data.activeItemId, ids[1]);
+  await page.previousSelected(); assert.equal(page.data.activeItemId, ids[0]);
+  page.backToHome();
+  assert.equal(page.data.selectionGridOpen, true); assert.equal(page.data.hasFile, false); assert.equal(page.data.selectedQuery, 'design');
+  assert.deepEqual(Array.from(page.data.selectedItems, (item: selectedFiles.SelectedItem) => item.id), ids);
+  const beforeRemoval = parses;
+  for (const id of ids.slice(1)) page.removeSelected({ currentTarget: { dataset: { id } } });
+  assert.equal(page.data.selectedCount, 1); assert.equal(page.data.selectionGridOpen, true); assert.equal(parses, beforeRemoval);
+  await page.openSelected(ids[0]); page.backToHome();
+  assert.equal(page.data.selectionGridOpen, true, 'A one-item preview opened from the grid still returns to that grid');
+  page.closeSelectionGrid(); assert.equal(page.data.selectedCount, 1); assert.equal(page.data.selectionGridOpen, false);
+  page.showSelectionGrid(); assert.equal(page.data.selectionGridOpen, true);
+});
+
+test('grid thumbnails use only original local JPG or PNG candidates and fail independently of preview status', async () => {
+  const files = [
+    { ...selected, name: 'photo.JPG', path: 'wxfile://photo.jpg' },
+    { ...selected, name: '相册图片 1', path: 'http://tmp/photo.png', source: 'album' },
+    { ...selected, name: 'camera.ARW', path: '/album/camera.ARW', source: 'album' },
+    { ...selected, name: 'large.PSB', path: '/chat/large.psb' },
+    { ...selected, name: 'large.tif', path: '/chat/large.tif' },
+    { ...selected, name: 'network.jpg', path: 'https://example.invalid/image.jpg' },
+    { ...selected, name: 'renamed.jpg', path: '/chat/renamed.jpg' },
+  ];
+  const { page } = loadPage({ chooseDesignFiles: async () => ({ files, rejected: 0, overflow: 0 }),
+    preparePreview: () => assert.fail('Showing thumbnails must not call preparePreview') });
+  await page.chooseChatFile();
+  assert.deepEqual(Array.from(page.data.visibleItems, (item: { thumbnailPath: string }) => item.thumbnailPath), [files[0].path, files[1].path, '', '', '', '', files[6].path]);
+  const [a] = page.data.selectedItems;
+  page.onSelectionThumbnailError({ currentTarget: { dataset: { id: a.id, path: a.path } } });
+  assert.equal(page.data.visibleItems[0].thumbnailPath, ''); assert.equal(page.data.selectedItems[0].status, '待预览');
+  assert.equal(page.data.visibleItems[1].thumbnailPath, files[1].path);
+  // Actual parser metadata wins over the filename hint, without ever using a derived preview file as a thumbnail.
+  page.updateSelected(page.data.selectedItems.map((item: selectedFiles.SelectedItem, i: number) => i === 6 ? { ...item, category: 'RAW', status: '已成功预览' } : item));
+  assert.equal(page.data.visibleItems[6].thumbnailPath, ''); assert.equal(page.data.visibleItems[6].formatLabel, 'RAW');
+  page.updateSelected(page.data.selectedItems.map((item: selectedFiles.SelectedItem) => item.id === a.id ? { ...item, path: '/new-photo.png' } : item));
+  page.onSelectionThumbnailError({ currentTarget: { dataset: { id: a.id, path: a.path } } });
+  assert.equal(page.data.visibleItems[0].thumbnailPath, '/new-photo.png'); assert.equal(page.thumbnailFailures.size, 0);
+  page.onSelectionThumbnailError({ currentTarget: { dataset: { id: a.id, path: '/new-photo.png' } } });
+  page.removeSelected({ currentTarget: { dataset: { id: a.id } } }); assert.equal(page.thumbnailFailures.size, 0);
+});
+
+test('grid tools expand exclusively while search and category filters continue to combine', async () => {
+  const name = '很长的文件名'.repeat(20) + '.PSD';
+  const { page, modals } = loadPage({ chooseDesignFiles: async () => ({ files: [{ ...selected, name }, { ...selected, name: 'cloud.PNG', path: '/cloud.png' }], rejected: 0, overflow: 0 }) });
+  await page.chooseChatFile(); assert.equal(page.data.selectionPanel, '');
+  const toggle = (panel: string) => page.toggleSelectionPanel({ currentTarget: { dataset: { panel } } });
+  toggle('search'); assert.equal(page.data.selectionPanel, 'search');
+  page.searchSelection({ detail: { value: 'CLOUD' } });
+  toggle('filter'); assert.equal(page.data.selectionPanel, 'filter');
+  page.filterSelection({ currentTarget: { dataset: { category: 'RAW' } } });
+  assert.equal(page.data.visibleItems.length, 0); assert.equal(page.data.selectedCount, 2);
+  toggle('manage'); assert.equal(page.data.selectionPanel, 'manage');
+  toggle('manage'); assert.equal(page.data.selectionPanel, '');
+  page.showSelectedInfo({ currentTarget: { dataset: { id: page.data.selectedItems[0].id } } });
+  assert.ok(modals[0].content?.includes(name)); assert.equal(page.data.selectedItems[0].name, name);
+});
+
+test('grid native back sessions cannot close a preview or a newer grid session', async () => {
+  const { page } = loadPage({ chooseDesignFiles: async () => ({ files: [selected, { ...selected, path: '/b' }], rejected: 0, overflow: 0 }) });
+  await page.chooseChatFile(); const session = page.data.gridBackSessions[0];
+  const back = (id: number) => page.onSelectionGridBack({ currentTarget: { dataset: { session: id } } });
+  await page.openSelected(page.data.selectedItems[0].id);
+  back(session); assert.equal(page.data.hasFile, true);
+  page.backToHome(); const next = page.data.gridBackSessions[0]; assert.notEqual(next, session);
+  back(session); assert.equal(page.data.selectionGridOpen, true);
+  back(next); assert.equal(page.data.selectionGridOpen, false); assert.equal(page.data.selectedCount, 2);
+  page.showSelectionGrid(); page.setData({ busy: true, exportMode: 'delivery' });
+  back(page.data.gridBackSessions[0]); assert.equal(page.data.selectionGridOpen, true);
+});
+
+test('chat direct opening replaces a grid with the existing single-file preview path', async () => {
+  const direct = { ...selected, name: 'direct.psd', path: 'wxfile://direct.psd', source: 'chat-open' };
+  let pending: typeof direct | undefined;
+  const { page } = loadPage({ chooseDesignFiles: async () => ({ files: [selected, { ...selected, path: '/b' }], rejected: 0, overflow: 0 }) },
+    { getApp: () => ({ takeChatFile: () => { const file = pending; pending = undefined; return file; } }) });
+  await page.chooseChatFile(); assert.equal(page.data.selectionGridOpen, true);
+  pending = direct; page.onShow(); await waitFor(() => !page.data.busy, 'direct open from grid');
+  assert.equal(page.data.selectedCount, 1); assert.equal(page.data.hasFile, true); assert.equal(page.data.selectionGridOpen, false);
+  assert.equal(page.data.selectedItems[0].path, direct.path); assert.equal(page.data.gridBackSessions.length, 0);
+  page.backToHome(); assert.equal(page.data.selectionGridOpen, false);
+});
+
+test('one native back layer waits for the old grid to leave before guarding a preview', async () => {
+  const { page } = loadPage({ chooseDesignFiles: async () => ({ files: [selected, { ...selected, path: '/b' }], rejected: 0, overflow: 0 }) });
+  page.onLoad(); await page.chooseChatFile();
+  assert.equal(page.data.backGuardOpen, true); assert.equal(page.data.backGuardTarget, 'grid');
+  const gridSession = page.data.backGuardSession;
+  await page.openSelected(page.data.selectedItems[0].id);
+  assert.equal(page.data.hasFile, true); assert.equal(page.data.backGuardOpen, false);
+  assert.equal(page.backGuardClosing, true); assert.equal(page.data.backGuardSession, gridSession);
+  page.onNativeBackBeforeLeave(); assert.equal(page.backGuardReturn, undefined, 'A programmatic close must not become a user return');
+  page.onNativeBackAfterLeave();
+  assert.equal(page.data.hasFile, true); assert.equal(page.data.backGuardTarget, 'preview'); assert.equal(page.data.backGuardOpen, true);
+  page.onNativeBackAfterLeave(); assert.equal(page.data.hasFile, true, 'A duplicate completion must not return another level');
+  const wxml = readFileSync('src/pages/index/index.wxml', 'utf8');
+  assert.equal(wxml.match(/<page-container\b/g)?.length, 1, 'The native SDK rejects a second page-container instance');
+});
+
+test('native return closes one visual level at a time and releases the existing preview through its normal path', async () => {
+  const { page, cleanups } = loadPage({ chooseDesignFiles: async () => ({ files: [selected, { ...selected, path: '/b' }], rejected: 0, overflow: 0 }) });
+  page.onLoad(); await page.chooseChatFile(); await page.openSelected(page.data.selectedItems[0].id); page.onNativeBackAfterLeave();
+  const before = cleanups();
+  page.onNativeBackBeforeLeave(); assert.equal(page.data.hasFile, true, 'Retargeting waits until the native exit transition ends');
+  page.onNativeBackBeforeLeave(); page.onNativeBackAfterLeave();
+  assert.equal(page.data.hasFile, false); assert.equal(page.data.selectionGridOpen, true); assert.equal(page.data.selectedCount, 2);
+  assert.equal(page.data.backGuardTarget, 'grid'); assert.equal(page.data.backGuardOpen, true); assert.equal(cleanups(), before + 1);
+  page.onNativeBackBeforeLeave(); page.onNativeBackAfterLeave();
+  assert.equal(page.data.selectionGridOpen, false); assert.equal(page.data.backGuardOpen, false); assert.equal(page.data.selectedCount, 2);
+});
+
+test('a native return captured for an old preview cannot close a replacement file or a disposed page', async () => {
+  const { page } = loadPage(); page.onLoad(); await page.chooseFile();
+  const old = page.data.backGuardSession;
+  page.onNativeBackBeforeLeave();
+  page.backToHome(); await page.chooseFile();
+  assert.notEqual(page.data.previewBackSessions[0], old);
+  page.onNativeBackAfterLeave(); assert.equal(page.data.hasFile, true); assert.equal(page.data.backGuardOpen, true);
+  page.onNativeBackBeforeLeave(); page.onUnload(); const state = JSON.stringify(page.data);
+  page.onNativeBackAfterLeave(); assert.equal(JSON.stringify(page.data), state);
+});
+
+test('pending native back arming ignores an obsolete level and a supported show-property capability is accepted', async () => {
+  let defer = false; const ticks: (() => void)[] = [];
+  const { page } = loadPage({}, { canIUse: (name: string) => name !== 'page-container', nextTick: (done: () => void) => { if (defer) ticks.push(done); else done(); } });
+  page.onLoad(); await page.chooseFile(); assert.equal(page.data.canGuardPreview, true);
+  defer = true; page.backToHome(); page.onNativeBackAfterLeave();
+  assert.equal(page.data.backGuardOpen, false);
+  page.showSelectionGrid(); page.closeSelectionGrid();
+  while (ticks.length) ticks.shift()!();
+  assert.equal(page.data.backGuardOpen, false); assert.equal(page.data.selectionGridOpen, false);
 });

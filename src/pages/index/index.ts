@@ -55,7 +55,10 @@ function copyText(data: string, successTitle: string) {
 Page({
   data: {
     selectedItems: [] as SelectedItem[],
-    visibleItems: [] as SelectedItem[],
+    visibleItems: [] as (SelectedItem & { thumbnailPath: string; formatLabel: string })[],
+    selectionGridOpen: false,
+    selectionPanel: '' as '' | 'search' | 'filter' | 'manage',
+    gridBackSessions: [] as number[],
     selectedCount: 0,
     activeItemId: '',
     activePosition: 0,
@@ -72,6 +75,9 @@ Page({
     previewToolsOpen: false,
     canGuardPreview: false,
     previewBackSessions: [] as number[],
+    backGuardOpen: false,
+    backGuardTarget: '' as '' | 'preview' | 'grid',
+    backGuardSession: 0,
     hasFile: false,
     busy: false,
     busyText: '',
@@ -128,6 +134,11 @@ Page({
   // Geometry uses live native readback; data.zoom is only the throttled toolbar value.
   selectedSerial: 0,
   selectionVersion: 0,
+  gridSerial: 0,
+  thumbnailFailures: new Map<string, string>(),
+  backGuardVersion: 0,
+  backGuardClosing: false,
+  backGuardReturn: undefined as { target: 'preview' | 'grid'; session: number } | undefined,
   viewportZoom: 1,
   zoomTimer: undefined as ReturnType<typeof setTimeout> | undefined,
   pixelRatio: undefined as number | undefined,
@@ -246,7 +257,7 @@ Page({
   onLoad() {
     this.getPixelRatio();
     let canGuardPreview = false;
-    try { canGuardPreview = !!wx.canIUse?.('page-container'); } catch { /* Older clients retain the visible back button. */ }
+    try { canGuardPreview = !!(wx.canIUse?.('page-container') || wx.canIUse?.('page-container.show')); } catch { /* Older clients retain the visible back button. */ }
     this.setData({ canCopyDiagnostic: typeof wx.setClipboardData === 'function', canGuardPreview });
     if (!this.memoryListener && typeof wx.onMemoryWarning === 'function') {
       this.memoryListener = () => { void this.handleMemoryWarning(); };
@@ -421,6 +432,7 @@ Page({
   onReady() {
     // Keep the Canvas2D node mounted: native canvas decoding/export needs a real node.
     this.getCanvas().catch(() => { /* A selection displays a useful error if initialization fails. */ });
+    this.updateBackGuard();
   },
 
   onShow() {
@@ -498,6 +510,8 @@ Page({
     this.stopSvgAnimation();
     this.svgAnimation = undefined;
     this.disposed = true;
+    this.backGuardVersion++;
+    this.backGuardReturn = undefined;
     this.frameVersion++;
     this.previewFrame = undefined;
     this.updateScreenAwake();
@@ -555,9 +569,92 @@ Page({
 
   updateSelected(items?: SelectedItem[]) {
     items ||= this.data.selectedItems;
+    // Only original, local JPG/PNG candidates reach the native image component.
+    // Its error callback removes the thumbnail, never the file or parser status.
+    for (const [id, path] of this.thumbnailFailures) {
+      if (!items.some(item => item.id === id && item.path === path)) this.thumbnailFailures.delete(id);
+    }
+    const visibleItems = filterSelected(items, this.data.selectedCategory, this.data.selectedQuery).map(item => {
+      const extension = (item.name.match(/\.(jpe?g|png|ps[db])$/i)?.[1]
+        || item.path.match(/\.(jpe?g|png)$/i)?.[1] || '').toUpperCase();
+      const photo = item.category === '图片' && /^(?:JPE?G|PNG)$/.test(extension);
+      const local = /^(?:wxfile:\/\/|http:\/\/tmp\/|[A-Za-z]:[\\/]|\/(?!\/))/.test(item.path);
+      return { ...item, thumbnailPath: photo && local && this.thumbnailFailures.get(item.id) !== item.path ? item.path : '',
+        formatLabel: item.category === 'PSD / PSB' ? extension === 'PSB' ? 'PSB' : 'PSD'
+          : photo ? extension === 'PNG' ? 'PNG' : 'JPG' : item.category === '其他' ? '文件' : item.category };
+    });
     const activePosition = items.findIndex(item => item.id === this.data.activeItemId) + 1;
     this.setData({ selectedItems: items, selectedCount: items.length, activePosition,
-      visibleItems: filterSelected(items, this.data.selectedCategory, this.data.selectedQuery) });
+      visibleItems, ...(!items.length ? { selectionGridOpen: false, selectionPanel: '' as const, gridBackSessions: [] } : {}) });
+    if (!items.length) this.updateBackGuard();
+  },
+  showSelectionGrid() {
+    if (this.disposed || this.data.busy || this.data.selectionBusy || !this.data.selectedCount) return;
+    if (this.data.hasFile) this.backToHome();
+    this.setData({ selectionGridOpen: true, gridBackSessions: [++this.gridSerial], selectionPanel: '', themePickerOpen: false }, () => this.updateBackGuard());
+  },
+  closeSelectionGrid() {
+    if (this.disposed || this.data.hasFile || this.data.busy || this.data.selectionBusy) return;
+    this.setData({ selectionGridOpen: false, gridBackSessions: [], selectionPanel: '' }, () => this.updateBackGuard());
+  },
+  onSelectionGridBack(event: WechatMiniprogram.CustomEvent) {
+    if (this.data.selectionGridOpen && Number(event.currentTarget.dataset.session) === this.data.gridBackSessions[0]) this.closeSelectionGrid();
+  },
+  updateBackGuard() {
+    const version = ++this.backGuardVersion;
+    if (this.disposed || !this.data.canGuardPreview || this.backGuardClosing) return;
+    const target = this.data.hasFile ? 'preview' : this.data.selectionGridOpen ? 'grid' : '';
+    const session = (target === 'preview' ? this.data.previewBackSessions[0] : target === 'grid' ? this.data.gridBackSessions[0] : 0) || 0;
+    if (this.data.backGuardOpen) {
+      if (this.data.backGuardTarget === target && this.data.backGuardSession === session) return;
+      // The SDK permits one container. Let its old transition finish before retargeting it.
+      this.backGuardClosing = true;
+      this.backGuardReturn = undefined;
+      this.setData({ backGuardOpen: false });
+      return;
+    }
+    this.setData({ backGuardTarget: target, backGuardSession: session }, () => wx.nextTick(() => {
+      if (this.disposed || this.backGuardClosing || version !== this.backGuardVersion) return;
+      this.setData({ backGuardOpen: !!target && !!session });
+    }));
+  },
+  onNativeBackBeforeLeave() {
+    if (this.disposed || !this.data.canGuardPreview || this.backGuardClosing || !this.data.backGuardOpen) return;
+    const { backGuardTarget: target, backGuardSession: session } = this.data;
+    if (!target) return;
+    // Freeze the origin while the native layer closes; its events carry no session detail.
+    this.backGuardClosing = true;
+    this.backGuardReturn = { target, session };
+    this.setData({ backGuardOpen: false });
+  },
+  onNativeBackAfterLeave() {
+    if (this.disposed || !this.backGuardClosing) return;
+    const returning = this.backGuardReturn;
+    this.backGuardReturn = undefined;
+    this.backGuardClosing = false;
+    if (returning) {
+      const event = { currentTarget: { dataset: { session: returning.session } } } as unknown as WechatMiniprogram.CustomEvent;
+      if (returning.target === 'preview') this.onPreviewBack(event);
+      else this.onSelectionGridBack(event);
+    }
+    this.updateBackGuard();
+  },
+  toggleSelectionPanel(event: WechatMiniprogram.TouchEvent) {
+    const panel = event.currentTarget.dataset.panel;
+    if (!this.data.selectionGridOpen || this.data.hasFile || this.data.busy || !['search', 'filter', 'manage'].includes(panel)) return;
+    this.setData({ selectionPanel: this.data.selectionPanel === panel ? '' : panel });
+  },
+  onSelectionThumbnailError(event: WechatMiniprogram.CustomEvent) {
+    const { id, path } = event.currentTarget.dataset;
+    if (this.disposed || !this.data.selectedItems.some(item => item.id === id && item.path === path)) return;
+    this.thumbnailFailures.set(id, path); this.updateSelected();
+  },
+  showSelectedInfo(event: WechatMiniprogram.TouchEvent) {
+    const item = this.data.selectedItems.find(item => item.id === event.currentTarget.dataset.id);
+    if (!item || this.disposed) return;
+    wx.showModal({ title: '文件信息', content: [item.name, SOURCE_LABELS[item.source || 'chat-file'],
+      item.size > 0 ? sizeLabel(item.size) + ' · ' + item.size + ' 字节' : '大小待核验',
+      item.status, item.error || ''].filter(Boolean).join('\n'), showCancel: false });
   },
   filterSelection(event: WechatMiniprogram.TouchEvent) {
     const category = event.currentTarget.dataset.category;
@@ -578,14 +675,16 @@ Page({
       this.setData({ selectionBusy: true, busy: true, busyText: '正在选择文件…', selectionNotice: '', errorMessage: '', errorCode: '', canRetryChatFile: false, canRestartPicker: false });
       const result = await picking;
       if (this.disposed || version !== this.selectionVersion) return;
-      const previousCount = this.data.selectedItems.length;
       const added = appendSelected(this.data.selectedItems, result.files, () => 'selected-' + (++this.selectedSerial));
       this.updateSelected(added.items);
       const rejected = result.rejected || 0, overflow = (result.overflow || 0) + added.overflow;
       const notice = [rejected ? rejected + ' 项数据无效，未加入' : '', overflow ? overflow + ' 项超过容量，未加入' : ''].filter(Boolean).join('；');
       this.setData({ selectionNotice: notice, busy: false, busyText: '', selectionBusy: false });
       if (notice) wx.showModal({ title: '部分项目未加入', content: notice, showCancel: false });
-      if (result.files.length === 1 && added.items.length > previousCount) await this.openSelected(added.items[added.items.length - 1].id);
+      if (added.items.length === 1) {
+        this.setData({ selectionGridOpen: false, gridBackSessions: [], selectionPanel: '' });
+        await this.openSelected(added.items[0].id);
+      } else this.showSelectionGrid();
     } catch (error) {
       if (!this.disposed && version === this.selectionVersion && errorMessage(error) !== '已取消选择') {
         this.reportError(error); this.showFileReadError();
@@ -632,6 +731,7 @@ Page({
     try {
       const file = fromPicker ? await chooseDesignFile(input) : input;
       if (this.disposed || jobId !== this.jobId) return;
+      if (file.source === 'chat-open') this.setData({ selectionGridOpen: false, gridBackSessions: [], selectionPanel: '' });
       if (!selectedId) {
         const added = appendSelected(file.source === 'chat-open' ? [] : this.data.selectedItems, [file], () => 'selected-' + (++this.selectedSerial));
         if (added.overflow) throw new QuickViewError('SELECTION_FULL', '已满 9 项，请先移除。');
@@ -662,7 +762,7 @@ Page({
         format: '', dimensions: '', colorInfo: '', fileFacts: [], previewPath: '', stageStyle: '', originalImage: '', rawAutoAvailable: false, rawAutoEnabled: false, canRawJpeg: false, canViewRawJpeg: false, rawJpegSize: '', rawJpegInline: false, pixelPreview: false, viewportMounted: true, isDocument: false, canShareDocument: false, canShareImage: false,
         canSave: false, canPlaySvg: false, previewAtOriginalSize: false, exportMode: '', canNative: false, nativeState: 'IDLE', nativeProgress: 0,
         warnings: [], importantWarnings: [], previewDetailsOpen: false, previewToolsOpen: false, memoryNotice: '', busyText: '正在本地解析…', busyHint: '正在生成设计稿预览',
-        zoom: 1, zoomCommand: 1, zoomLabel: '100%' }, () => wx.nextTick(resolve)));
+        zoom: 1, zoomCommand: 1, zoomLabel: '100%' }, () => { this.updateBackGuard(); wx.nextTick(resolve); }));
       if (this.disposed || jobId !== this.jobId) return;
       await cleanupPreview();
       const canvas = await this.getCanvas();
@@ -896,6 +996,7 @@ Page({
 
   backToHome() {
     const activeId = this.data.activeItemId;
+    const returnToGrid = this.data.selectionGridOpen || this.data.selectedCount > 1;
     this.selectionVersion++;
     this.setData({ activeItemId: '', activePosition: 0, selectionBusy: false });
     this.updateSelected(this.data.selectedItems.map(item => item.id === activeId && item.status === '正在打开' ? { ...item, status: '待预览' } : item));
@@ -917,11 +1018,11 @@ Page({
     this.rawOriginalPath = ''; this.rawAutoPath = ''; this.setRawAuto = undefined;
     this.rawExpiredPngModes = undefined;
     this.pixelSource = undefined;
-    this.setData({ hasFile: false, previewBackSessions: [], rawAutoAvailable: false, rawAutoEnabled: false, busy: false, busyText: '', busyHint: '', exportMode: '', filename: '', filesize: '',
+    this.setData({ hasFile: false, previewBackSessions: [], selectionGridOpen: returnToGrid, gridBackSessions: returnToGrid ? [++this.gridSerial] : [], selectionPanel: '', rawAutoAvailable: false, rawAutoEnabled: false, busy: false, busyText: '', busyHint: '', exportMode: '', filename: '', filesize: '',
       format: '', dimensions: '', colorInfo: '', fileFacts: [], previewPath: '', stageStyle: '', originalImage: '', canRawJpeg: false, canViewRawJpeg: false, rawJpegSize: '', rawJpegInline: false, pixelPreview: false, viewportMounted: true, isDocument: false, canShareDocument: false, canShareImage: false,
       canSave: false, canPlaySvg: false, previewAtOriginalSize: false, canNative: false, nativeState: 'IDLE', nativeProgress: 0,
       errorMessage: '', errorCode: '', pickerDiagnostic: '', canRetryChatFile: false, canRestartPicker: false, memoryNotice: '', warnings: [], importantWarnings: [], previewDetailsOpen: false, previewToolsOpen: false,
-      zoom: 1, zoomCommand: 1, zoomLabel: '100%' });
+      zoom: 1, zoomCommand: 1, zoomLabel: '100%' }, () => this.updateBackGuard());
     this.updateScreenAwake();
     this.offerUpdate();
     void cleanupPreview().catch(() => {});
