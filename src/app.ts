@@ -47,7 +47,7 @@ App({
     if (!this.foreground || this.pendingChatFile) return false;
     const pages = getCurrentPages(), page = pages[pages.length - 1];
     return !!page && !page.data.hasFile && !page.data.busy && !page.prepareTask && !page.exportTask
-      && !page.nativeTask && !page.detailTask && !page.memoryRecovery;
+      && !page.nativeTask && !page.deliveryTask && !page.detailTask && !page.memoryRecovery;
   },
 
   offerUpdate() {

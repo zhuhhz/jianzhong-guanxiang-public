@@ -1,3 +1,4 @@
+import * as selectedFiles from '../src/core/selected-files';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
@@ -42,6 +43,7 @@ function loadPage(overrides: Record<string, unknown> = {}, wxOverrides: Record<s
     cleanupPreview: async () => { cleanups++; },
     ...overrides,
   };
+  (platform as Record<string, unknown>).chooseDesignFiles = overrides.chooseDesignFiles || (async (source: unknown) => ({ files: [await (platform.chooseDesignFile as (source: unknown) => Promise<typeof selected>)(source)], rejected: 0, overflow: 0 }));
   const wx = { nextTick: (callback: () => void) => callback(), canIUse: () => true,
     saveImageToPhotosAlbum: () => {},
     getFileSystemManager: () => ({ access: (options: { fail: () => void }) => { accessFailures.push(options.fail); } }),
@@ -70,6 +72,7 @@ function loadPage(overrides: Record<string, unknown> = {}, wxOverrides: Record<s
     } };
   runInNewContext(code, { Page: (value: Record<string, any>) => { definition = value; }, wx, Error, setTimeout, clearTimeout, getApp: wxOverrides.getApp,
     require: (id: string) => {
+      if (id === '../../core/selected-files') return selectedFiles;
       if (id === '../../core/shared') return { LIMITS, QuickViewError };
       if (id === './photoshop-viewport') return { photoshopViewport, rawPixelZoom };
       assert.equal(id, '../../platform/wechat'); return platform;
@@ -303,6 +306,10 @@ test('returning home clears the preview without opening a picker and permits a n
   const beforeReturn = cleanups();
   page.backToHome();
   accessFailures[0](); // A check from the discarded preview must not report an error on home.
+  assert.equal(page.data.selectedItems.length, 1);
+  assert.equal(page.data.selectedItems[0].status, '已成功预览');
+  home.selectedItems = JSON.parse(JSON.stringify(page.data.selectedItems));
+  home.visibleItems = JSON.parse(JSON.stringify(page.data.visibleItems)); home.selectedCount = 1;
   assert.deepEqual(JSON.parse(JSON.stringify(page.data)), home);
   assert.equal(page.exportPath, '');
   assert.equal(page.documentPath, '');
@@ -995,9 +1002,13 @@ test('late native save/document callbacks cannot change the next file loading st
     await waitFor(() => nativeCalls === 1, 'The old native operation has actually started');
     page.backToHome();
     const next = page.chooseFile();
-    await waitFor(() => preparations === 2, 'Next parse is loading');
+    if (action === 'saveImage') {
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(preparations, 1, 'A new decode must wait for album delivery');
+    } else await waitFor(() => preparations === 2, 'Next parse is loading');
     fail(new Error('Old native failure'));
     await old;
+    await waitFor(() => preparations === 2, 'Next parse after delivery settles');
     assert.equal(page.data.busy, true);
     assert.equal(page.data.errorMessage, '');
     assert.equal(toasts.length, 0);
@@ -1909,7 +1920,7 @@ test('the existing full-screen camera JPEG fallback remains reachable when no in
   page.handlePreviewFailure(page.data.previewPath);
   assert.equal(page.data.previewPath, ''); assert.equal(page.data.canViewRawJpeg, true);
   const wxml = readFileSync('src/pages/index/index.wxml', 'utf8');
-  const placeholder = wxml.slice(wxml.indexOf('<view class="stage-message">'), wxml.indexOf('</scroll-view>'));
+  const placeholder = wxml.slice(wxml.indexOf('<view class="stage-message">'), wxml.indexOf('</scroll-view>', wxml.indexOf('<view class="stage-message">')));
   assert.match(placeholder, /<button wx:if="{{canViewRawJpeg}}"[^>]+bindtap="viewCameraJpeg"/);
   await page.viewCameraJpeg(); assert.equal(viewed, '/local/camera.jpg');
 });
@@ -2208,4 +2219,106 @@ test('rotation refreshes tiny Canvas aspect fit and ignores an older image load'
   page.onResize(); page.setData({ pixelPreview: false }); ticks.shift()!(); assert.equal(images.length, 2);
   defer = false;
   await page.saveImage(); assert.deepEqual(saved, [preview.exportPath]);
+});
+
+
+test('batch selection uses one shared capacity across chat and album without eager decoding', async () => {
+  for (const count of [1, 5, 9]) {
+    let parses = 0; const requests: [string, number][] = [];
+    const { page } = loadPage({ chooseDesignFiles: async (source: string, remaining: number) => {
+      requests.push([source, remaining]); return { files: Array.from({ length: count }, (_, i) => ({ ...selected, path: '/chat/' + i, name: i + '.psd', source })), rejected: 0, overflow: 0 };
+    }, preparePreview: async () => { parses++; return preview; } });
+    await page.chooseChatFile();
+    assert.equal(page.data.selectedCount, count); assert.equal(parses, count === 1 ? 1 : 0);
+    assert.deepEqual(requests, [['chat-all', 9]]);
+    if (count === 9) { await page.chooseAlbum(); assert.equal(requests.length, 1); }
+  }
+  const requests: number[] = []; let call = 0;
+  const { page } = loadPage({ chooseDesignFiles: async (source: string, count: number) => {
+    requests.push(count); call++;
+    return { files: Array.from({ length: call === 1 ? 5 : 4 }, (_, i) => ({ ...selected, path: source + i, source })), rejected: 0, overflow: 0 };
+  } });
+  await page.chooseChatFile(); await page.chooseAlbum();
+  assert.deepEqual(requests, [9, 4]); assert.equal(page.data.selectedCount, 9);
+  assert.equal(page.data.selectedItems[5].source, 'album'); assert.equal(page.data.hasFile, false);
+});
+
+test('batch cancellation and excess responses keep existing items and surface skipped entries', async () => {
+  let call = 0;
+  const { page, modals } = loadPage({ chooseDesignFiles: async () => {
+    if (++call === 2) throw new Error('已取消选择');
+    return { files: Array.from({ length: call === 1 ? 6 : 4 }, (_, i) => ({ ...selected, path: call + '/' + i })), rejected: call === 3 ? 1 : 0, overflow: 0 };
+  } });
+  await page.chooseChatFile(); const first = JSON.stringify(page.data.selectedItems);
+  await page.chooseAlbum(); assert.equal(JSON.stringify(page.data.selectedItems), first);
+  await page.chooseAlbum(); assert.equal(page.data.selectedCount, 9);
+  assert.match(page.data.selectionNotice, /1 项数据无效.*1 项超过容量/); assert.equal(modals.length, 1);
+});
+
+test('selected filtering never deletes entries and removal preserves unrelated items', async () => {
+  const { page } = loadPage({ chooseDesignFiles: async () => ({ files: [selected, { ...selected, path: '/other', name: 'Cloud.PNG' }], rejected: 0, overflow: 0 }) });
+  await page.chooseChatFile();
+  page.searchSelection({ detail: { value: 'CLOUD' } }); assert.equal(page.data.visibleItems.length, 1);
+  page.filterSelection({ currentTarget: { dataset: { category: 'RAW' } } }); assert.equal(page.data.visibleItems.length, 0);
+  assert.equal(page.data.selectedCount, 2);
+  await page.openSelected(page.data.selectedItems[0].id);
+  page.removeSelected({ currentTarget: { dataset: { id: page.data.selectedItems[1].id } } });
+  assert.equal(page.data.hasFile, true); assert.equal(page.data.selectedCount, 1);
+  page.removeSelected({ currentTarget: { dataset: { id: page.data.activeItemId } } });
+  assert.equal(page.data.hasFile, false); assert.equal(page.data.selectedCount, 0);
+});
+
+test('failed queue entries do not block later entries and exporting blocks switching', async () => {
+  const { page } = loadPage({ chooseDesignFiles: async () => ({ files: [selected, { ...selected, path: '/good' }], rejected: 0, overflow: 0 }),
+    preparePreview: async (file: typeof selected) => { if (file.path === selected.path) throw new Error('失效文件'); return preview; } });
+  await page.chooseChatFile(); const [a,b] = page.data.selectedItems;
+  await page.openSelected(a.id); assert.equal(page.data.selectedItems[0].status, '打开失败');
+  await page.openSelected(b.id); assert.equal(page.data.selectedItems[1].status, '已成功预览');
+  page.setData({ busy: true, exportMode: 'delivery' }); await page.openSelected(a.id);
+  page.removeSelected({ currentTarget: { dataset: { id: b.id } } });
+  assert.equal(page.data.activeItemId, b.id); assert.equal(page.data.selectedCount, 2);
+});
+
+test('rapid queue switching waits for obsolete parsing before starting the next file', async () => {
+  let finish!: () => void; const order: string[] = [];
+  const { page } = loadPage({ chooseDesignFiles: async () => ({ files: [selected, { ...selected, path: '/next' }], rejected: 0, overflow: 0 }),
+    preparePreview: async (file: typeof selected) => { order.push(file.path); if (file.path === selected.path) await new Promise<void>(resolve => { finish = resolve; }); return { ...preview, previewPath: file.path + '.png' }; } });
+  await page.chooseChatFile(); const [a,b] = page.data.selectedItems;
+  const opening = page.openSelected(a.id); await waitFor(() => !!finish, 'A parsing');
+  const switching = page.openSelected(b.id); await new Promise(resolve => setTimeout(resolve, 0));
+  assert.deepEqual(order, [selected.path]); finish(); await Promise.all([opening, switching]);
+  assert.deepEqual(order, [selected.path, '/next']); assert.equal(page.data.previewPath, '/next.png');
+  assert.equal(page.data.activeItemId, b.id); assert.equal(page.data.selectedItems[0].status, '待预览');
+  assert.equal(page.data.selectedItems[1].status, '已成功预览');
+});
+
+
+test('queue clear needs confirmation and an in-flight album delivery settles before the next decode', async () => {
+  let finish!: () => void, parses = 0;
+  const { page, modals } = loadPage({ chooseDesignFiles: async () => ({ files: [selected, { ...selected, path: '/b' }], rejected: 0, overflow: 0 }),
+    preparePreview: async () => { parses++; return { ...preview, exportSize: { width: 2, height: 3 } }; },
+    savePng: () => new Promise<void>(resolve => { finish = resolve; }) });
+  await page.chooseChatFile(); page.clearSelected();
+  modals[0].success?.({ confirm: false, cancel: true, content: '', errMsg: 'ok' }); assert.equal(page.data.selectedCount, 2);
+  const [a,b] = page.data.selectedItems;
+  await page.openSelected(a.id); const saving = page.saveOriginalImage();
+  await waitFor(() => !!finish, 'album callback');
+  page.backToHome(); const switching = page.openSelected(b.id);
+  await new Promise(resolve => setImmediate(resolve)); assert.equal(parses, 1);
+  finish(); await Promise.all([saving, switching]); assert.equal(parses, 2); assert.equal(page.data.activeItemId, b.id);
+  page.backToHome(); page.clearSelected();
+  modals[1].success?.({ confirm: true, cancel: false, content: '', errMsg: 'ok' }); assert.equal(page.data.selectedCount, 0);
+});
+
+
+test('expired queue preview becomes failed and old clear confirmation cannot remove a newer preview', async () => {
+  const { page, modals, accessFailures } = loadPage();
+  await page.chooseChatFile(); const id = page.data.activeItemId;
+  page.onShow(); accessFailures[0]();
+  assert.equal(page.data.selectedItems[0].status, '打开失败');
+  await page.openSelected(id); assert.equal(page.data.selectedItems[0].status, '已成功预览');
+  page.backToHome(); page.clearSelected(); const clear = modals[modals.length - 1];
+  await page.openSelected(id);
+  clear.success?.({ confirm: true, cancel: false, content: '', errMsg: 'ok' });
+  assert.equal(page.data.selectedCount, 1); assert.equal(page.data.hasFile, true);
 });

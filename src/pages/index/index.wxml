@@ -12,7 +12,7 @@
     <view class="subtitle">设计文件，打开就看。</view>
 
     <button class="primary choose" bindtap="chooseChatFile" loading="{{busy}}" disabled="{{busy}}">{{busy ? busyText : '从微信聊天选择文件'}}</button>
-    <button class="choose-hint" bindtap="chooseAlbum" aria-label="从相册选择 RAW 图片，实际格式以微信返回为准" disabled="{{busy}}">从相册选择 RAW 图片</button>
+    <button class="choose-hint" bindtap="chooseAlbum" aria-label="从手机相册添加照片，原图及格式以微信返回为准" disabled="{{busy}}">从手机相册选择照片</button>
     <view wx:if="{{errorMessage}}" class="notice error" role="alert">
       <text>{{errorMessage}}</text>
       <button wx:if="{{canRestartPicker}}" class="diagnostic-button" bindtap="restartAfterEmptyPicker" disabled="{{busy}}">重新进入小程序</button>
@@ -20,6 +20,18 @@
       <button wx:if="{{canCopyDiagnostic}}" class="diagnostic-button" bindtap="copyDiagnostic">复制诊断信息</button>
     </view>
 
+    <view wx:if="{{selectedCount}}" class="selected-list">
+      <view class="selected-heading"><text>已选 {{selectedCount}} / 9</text><button bindtap="clearSelected" disabled="{{busy}}">清空列表</button></view>
+      <input class="selected-search" value="{{selectedQuery}}" bindinput="searchSelection" maxlength="200" placeholder="搜索已选文件名" aria-label="搜索已选文件名" />
+      <scroll-view class="selected-filters" scroll-x="{{true}}"><button wx:for="{{selectedCategories}}" wx:key="*this" data-category="{{item}}" bindtap="filterSelection" class="{{selectedCategory === item ? 'selected-filter-active' : ''}}">{{item}}</button></scroll-view>
+      <view wx:if="{{selectionNotice}}" class="selected-note" role="status">{{selectionNotice}}</view>
+      <view wx:if="{{!visibleItems.length}}" class="selected-note">没有匹配的已选文件</view>
+      <view wx:for="{{visibleItems}}" wx:key="id" class="selected-row">
+        <button class="selected-open" data-id="{{item.id}}" bindtap="openSelectedTap" disabled="{{selectionBusy}}"><text class="selected-name">{{item.name}}</text><text class="selected-note">{{item.category}} · {{item.source === 'album' ? '相册' : item.source === 'chat-open' ? '聊天直开' : '微信聊天'}} · {{item.size > 0 ? item.size + ' 字节' : '大小待核验'}} · {{item.status}}</text><text wx:if="{{item.error}}" class="selected-note">{{item.error}}</text></button>
+        <button data-id="{{item.id}}" bindtap="removeSelected" disabled="{{busy}}" aria-label="移除 {{item.name}}">移除</button>
+      </view>
+      <view class="selected-note">按名称暂分类，打开后核验实际格式；一次只解析一项。</view>
+    </view>
     <view class="formats">
       <view class="format-row"><text class="format-tag">RAW</text><text class="format-description">相机高清 JPEG · 传感器 PNG（受限）</text></view>
       <view class="format-row"><text class="format-tag">PSD</text><text class="format-description">局部高清 · 原尺寸 PNG 保存（受限）</text></view>
@@ -49,6 +61,7 @@
         <view class="file-meta"><text wx:if="{{dimensions}}">{{dimensions}} · </text><text>{{filesize}}</text></view>
       </button>
     </view>
+    <view class="selected-navigation"><button bindtap="previousSelected" disabled="{{!!exportMode || selectionBusy || activePosition <= 1}}">上一项</button><text>{{activePosition}} / {{selectedCount}}</text><button bindtap="nextSelected" disabled="{{!!exportMode || selectionBusy || activePosition >= selectedCount}}">下一项</button><button bindtap="backToHome">文件列表</button></view>
     <view class="preview-body">
     <view class="stage preview-background-{{previewBackground}} {{isDocument ? 'document-stage' : ''}}" style="{{stageStyle}}">
       <movable-area wx:if="{{previewPath}}" class="preview-area" scale-area>

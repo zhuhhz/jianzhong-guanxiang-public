@@ -1,4 +1,5 @@
-import { chooseDesignFile, preparePreview, openAiDocument, sharePdfDocument, sharePreparedImage, savePng, saveNativePng, previewRawJpeg, saveRawJpeg, cleanupPreview, discardGeneratedPng, startSvgPlayback, type ChosenFile, type PhotoshopDetail, type PreparedPreview, type ImportSource } from '../../platform/wechat';
+import { MAX_SELECTED_ITEMS, appendSelected, filterSelected, categoryFor, type SelectedItem } from '../../core/selected-files';
+import { chooseDesignFile, chooseDesignFiles, preparePreview, openAiDocument, sharePdfDocument, sharePreparedImage, savePng, saveNativePng, previewRawJpeg, saveRawJpeg, cleanupPreview, discardGeneratedPng, startSvgPlayback, type ChosenFile, type PhotoshopDetail, type PreparedPreview, type ImportSource } from '../../platform/wechat';
 import { LIMITS, QuickViewError } from '../../core/shared';
 import { photoshopViewport, rawPixelZoom, type ViewRect } from './photoshop-viewport';
 
@@ -53,6 +54,16 @@ function copyText(data: string, successTitle: string) {
 
 Page({
   data: {
+    selectedItems: [] as SelectedItem[],
+    visibleItems: [] as SelectedItem[],
+    selectedCount: 0,
+    activeItemId: '',
+    activePosition: 0,
+    selectionBusy: false,
+    selectionNotice: '',
+    selectedCategory: '全部',
+    selectedQuery: '',
+    selectedCategories: ['全部', 'PSD / PSB', 'RAW', 'TIFF', 'AI', 'SVG', '图片'],
     theme: 'ink' as Theme,
     themePickerOpen: false,
     limitsOpen: false,
@@ -115,6 +126,8 @@ Page({
     zoomLabel: '100%',
   },
   // Geometry uses live native readback; data.zoom is only the throttled toolbar value.
+  selectedSerial: 0,
+  selectionVersion: 0,
   viewportZoom: 1,
   zoomTimer: undefined as ReturnType<typeof setTimeout> | undefined,
   pixelRatio: undefined as number | undefined,
@@ -146,6 +159,7 @@ Page({
   exportTask: undefined as Promise<string> | undefined,
   prepareNative: undefined as PreparedPreview['prepareNative'],
   nativeTask: undefined as Promise<string> | undefined,
+  deliveryTask: undefined as Promise<string> | undefined,
   nativePath: '',
   nativeVersion: 0,
   nativeHeight: 0,
@@ -299,6 +313,9 @@ Page({
       return;
     }
     this.pendingReadErrorJob = undefined;
+    if (this.data.hasFile && !this.data.previewPath && !this.documentPath) {
+      this.updateSelected(this.data.selectedItems.map(item => item.id === this.data.activeItemId ? { ...item, status: '打开失败', error: this.data.errorMessage } : item));
+    }
     const canRestart = this.data.canRestartPicker;
     const fail = () => {
       if (this.disposed || jobId !== this.jobId || !this.data.errorMessage) return;
@@ -520,9 +537,9 @@ Page({
   },
 
   // Each button opens its native picker directly in the tap stack.
-  chooseChatFile() { return this.chooseFile('chat-all'); },
-  retryChatFile() { if (this.data.canRetryChatFile && isPickerError(this.data.errorCode)) return this.chooseFile('chat-file'); },
-  chooseAlbum() { return this.chooseFile('album'); },
+  chooseChatFile() { return this.addSelected('chat-all'); },
+  retryChatFile() { if (this.data.canRetryChatFile && isPickerError(this.data.errorCode)) return this.addSelected('chat-file'); },
+  chooseAlbum() { return this.addSelected('album'); },
 
   restartAfterEmptyPicker() {
     if (!this.data.canRestartPicker || this.data.busy || this.data.hasFile || this.disposed) return;
@@ -536,7 +553,77 @@ Page({
     try { wx.restartMiniProgram({ path: 'pages/index/index', fail }); } catch { fail(); }
   },
 
-  async chooseFile(input: ImportSource | ChosenFile = 'chat-file') {
+  updateSelected(items?: SelectedItem[]) {
+    items ||= this.data.selectedItems;
+    const activePosition = items.findIndex(item => item.id === this.data.activeItemId) + 1;
+    this.setData({ selectedItems: items, selectedCount: items.length, activePosition,
+      visibleItems: filterSelected(items, this.data.selectedCategory, this.data.selectedQuery) });
+  },
+  filterSelection(event: WechatMiniprogram.TouchEvent) {
+    const category = event.currentTarget.dataset.category;
+    if (!this.data.selectedCategories.includes(category)) return;
+    this.setData({ selectedCategory: category }); this.updateSelected();
+  },
+  searchSelection(event: WechatMiniprogram.CustomEvent<{ value: string }>) {
+    this.setData({ selectedQuery: event.detail.value.slice(0, 200) }); this.updateSelected();
+  },
+  async addSelected(source: ImportSource) {
+    if (this.disposed || this.data.busy || this.data.selectionBusy) return;
+    const remaining = MAX_SELECTED_ITEMS - this.data.selectedItems.length;
+    if (!remaining) { wx.showToast({ title: '已满 9 项，请先移除', icon: 'none' }); return; }
+    const version = ++this.selectionVersion;
+    try {
+      // Invoke the native picker directly inside the user tap stack.
+      const picking = chooseDesignFiles(source, remaining);
+      this.setData({ selectionBusy: true, busy: true, busyText: '正在选择文件…', selectionNotice: '', errorMessage: '', errorCode: '', canRetryChatFile: false, canRestartPicker: false });
+      const result = await picking;
+      if (this.disposed || version !== this.selectionVersion) return;
+      const previousCount = this.data.selectedItems.length;
+      const added = appendSelected(this.data.selectedItems, result.files, () => 'selected-' + (++this.selectedSerial));
+      this.updateSelected(added.items);
+      const rejected = result.rejected || 0, overflow = (result.overflow || 0) + added.overflow;
+      const notice = [rejected ? rejected + ' 项数据无效，未加入' : '', overflow ? overflow + ' 项超过容量，未加入' : ''].filter(Boolean).join('；');
+      this.setData({ selectionNotice: notice, busy: false, busyText: '', selectionBusy: false });
+      if (notice) wx.showModal({ title: '部分项目未加入', content: notice, showCancel: false });
+      if (result.files.length === 1 && added.items.length > previousCount) await this.openSelected(added.items[added.items.length - 1].id);
+    } catch (error) {
+      if (!this.disposed && version === this.selectionVersion && errorMessage(error) !== '已取消选择') {
+        this.reportError(error); this.showFileReadError();
+      }
+    } finally {
+      if (!this.disposed && version === this.selectionVersion) this.setData({ selectionBusy: false, busy: false, busyText: '' });
+    }
+  },
+  openSelectedTap(event: WechatMiniprogram.TouchEvent) { return this.openSelected(event.currentTarget.dataset.id); },
+  async openSelected(id: string) {
+    const item = this.data.selectedItems.find(item => item.id === id);
+    if (!item || this.disposed || this.data.selectionBusy) return;
+    if (this.data.busy) {
+      if (!this.prepareTask || this.data.exportMode) return;
+      this.backToHome();
+    }
+    if (id === this.data.activeItemId && this.data.hasFile && (this.data.previewPath || this.documentPath) && item.status === '已成功预览') return;
+    await this.chooseFile(item, id);
+  },
+  previousSelected() { const item = this.data.selectedItems[this.data.activePosition - 2]; if (item) return this.openSelected(item.id); },
+  nextSelected() { const item = this.data.selectedItems[this.data.activePosition]; if (item) return this.openSelected(item.id); },
+  removeSelected(event: WechatMiniprogram.TouchEvent) {
+    if (this.data.busy || this.data.selectionBusy) return;
+    const id = event.currentTarget.dataset.id;
+    this.selectionVersion++;
+    if (id === this.data.activeItemId) this.backToHome();
+    this.updateSelected(this.data.selectedItems.filter(item => item.id !== id));
+  },
+  clearSelected() {
+    if (this.data.busy || this.data.selectionBusy || !this.data.selectedItems.length) return;
+    const version = this.selectionVersion, jobId = this.jobId;
+    wx.showModal({ title: '清空已选列表？', content: '仅移除列表项目，原文件保持不变。',
+      success: result => {
+        if (!result.confirm || this.disposed || this.data.busy || jobId !== this.jobId || version !== this.selectionVersion) return;
+        this.backToHome(); this.selectionVersion++; this.updateSelected([]);
+      } });
+  },
+  async chooseFile(input: ImportSource | ChosenFile = 'chat-file', selectedId?: string) {
     if (this.data.busy || this.disposed) return;
     const fromPicker = typeof input === 'string';
     const jobId = ++this.jobId;
@@ -545,11 +632,19 @@ Page({
     try {
       const file = fromPicker ? await chooseDesignFile(input) : input;
       if (this.disposed || jobId !== this.jobId) return;
+      if (!selectedId) {
+        const added = appendSelected(file.source === 'chat-open' ? [] : this.data.selectedItems, [file], () => 'selected-' + (++this.selectedSerial));
+        if (added.overflow) throw new QuickViewError('SELECTION_FULL', '已满 9 项，请先移除。');
+        selectedId = added.items[added.items.length - 1].id;
+        this.updateSelected(added.items);
+      }
+      this.setData({ activeItemId: selectedId });
+      this.updateSelected(this.data.selectedItems.map(item => item.id === selectedId ? { ...item, status: '正在打开', error: '' } : item));
       this.stopSvgAnimation();
       this.svgAnimation = undefined;
       this.setData({ busyText: '正在准备文件…' });
       // A cancelled prepare can still own the shared native Canvas until its I/O settles.
-      const previousTasks = [this.prepareTask, this.exportTask, this.nativeTask];
+      const previousTasks = [this.prepareTask, this.exportTask, this.nativeTask, this.deliveryTask];
       await Promise.all([...previousTasks.map(task => task?.catch(() => {})), this.clearDetail()]);
       if (this.disposed || jobId !== this.jobId) return;
       this.exportPath = '';
@@ -647,9 +742,12 @@ Page({
           if (pixelPreview) this.drawPixelPreview(preview.previewPath!, info.width!, info.height!, jobId);
         });
       if (preview.documentPath) await openAiDocument(preview.documentPath);
+      if (!this.disposed && jobId === this.jobId) this.updateSelected(this.data.selectedItems.map(item => item.id === selectedId
+        ? { ...item, status: '已成功预览', size: info.filesize, category: categoryFor(item, info.format), error: '' } : item));
     } catch (error) {
       if (!this.disposed && jobId === this.jobId && errorMessage(error) !== '已取消选择') {
         this.reportError(error);
+        this.updateSelected(this.data.selectedItems.map(item => item.id === selectedId ? { ...item, status: '打开失败', error: errorMessage(error) } : item));
         readFailed = true;
       }
     } finally {
@@ -797,6 +895,10 @@ Page({
   },
 
   backToHome() {
+    const activeId = this.data.activeItemId;
+    this.selectionVersion++;
+    this.setData({ activeItemId: '', activePosition: 0, selectionBusy: false });
+    this.updateSelected(this.data.selectedItems.map(item => item.id === activeId && item.status === '正在打开' ? { ...item, status: '待预览' } : item));
     this.stopSvgAnimation();
     this.svgAnimation = undefined;
     this.previewFrame = undefined; this.frameVersion++;
@@ -986,7 +1088,10 @@ Page({
       }
       await shown;
       if (!current()) return;
-      await savePng(this.exportPath, this.data.originalImage ? '图片' : 'PNG', raw, raw ? current : undefined);
+      const path = this.exportPath;
+      const delivery = savePng(path, this.data.originalImage ? '图片' : 'PNG', raw, current).then(() => path);
+      this.deliveryTask = delivery;
+      try { await delivery; } finally { if (this.deliveryTask === delivery) this.deliveryTask = undefined; }
       if (current()) wx.showToast({ title: '已保存到相册', icon: 'success' });
     } catch (error) {
       if (current() && (!raw || errorCode(error) !== 'CANCELLED')) {
@@ -1037,7 +1142,10 @@ Page({
         await this.showExport('delivery', '正在保存原尺寸 PNG…');
         if (!current()) return;
       }
-      await saveNativePng(this.nativePath, current, raw);
+      const path = this.nativePath;
+      const delivery = saveNativePng(path, current, raw).then(() => path);
+      this.deliveryTask = delivery;
+      try { await delivery; } finally { if (this.deliveryTask === delivery) this.deliveryTask = undefined; }
       if (current()) {
         this.setData({ nativeState: 'READY' });
         wx.showToast({ title: '已保存到相册', icon: 'success' });

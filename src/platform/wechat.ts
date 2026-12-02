@@ -1,3 +1,4 @@
+import { MAX_SELECTED_ITEMS } from '../core/selected-files';
 import { checkFileSize, detectFormat, inspectAiFile, isTiffHeader, RAW_EXTENSIONS, type FileInfo } from '../core/files';
 import { readCameraRawDirectory, readCameraRawPreview, rawPreviewJpeg } from '../core/camera-raw';
 import { autoRawTone } from '../core/raw-auto';
@@ -167,41 +168,70 @@ function pickerResultError(source: ImportSource, files: unknown, file: unknown, 
   return Object.assign(new QuickViewError(code, message), { pickerDiagnostic });
 }
 
-export function chooseDesignFile(source: ImportSource = 'chat-file'): Promise<ChosenFile> {
+interface NativeSelection {
+  tempFiles?: ArrayLike<{ path?: string; tempFilePath?: string; name?: string; size: number; type?: string }>;
+  type?: string;
+}
+export interface ChosenFiles { files: ChosenFile[]; rejected: number; overflow: number }
+
+// Both contracts open the native chooser synchronously from the user's tap.
+function nativeSelection(source: ImportSource, count: number): Promise<NativeSelection> {
   const base = typeof wx.getAppBaseInfo === 'function' ? wx.getAppBaseInfo() : wx.getSystemInfoSync();
   const sdk = (base.SDKVersion || '').split('.').map(Number);
-  if (!sdk.length || !Number.isFinite(sdk[0])
-    || sdk[0] < 2 || (sdk[0] === 2 && (sdk[1] || 0) < 11)) {
+  if (!sdk.length || !Number.isFinite(sdk[0]) || sdk[0] < 2 || (sdk[0] === 2 && (sdk[1] || 0) < 11)) {
     return Promise.reject(new QuickViewError('SDK_TOO_OLD', '需要微信基础库 2.11.0 或以上，请升级微信后重试。'));
   }
-  const nameOnly = (name: string) => name.split(/[\\/]/).pop()!.slice(0, 200);
   if (source === 'album') {
     if (typeof wx.chooseMedia !== 'function' || !wx.canIUse('chooseMedia')) return Promise.reject(new QuickViewError('API_UNAVAILABLE', '当前微信无法选择相册原图。请从聊天以文件形式导入 RAW 原稿。'));
-    return new Promise((resolve, reject) => wx.chooseMedia({ count: 1, mediaType: ['image'], sourceType: ['album'], sizeType: ['original'],
-      success: result => {
-        const file = result?.tempFiles?.[0];
-        if (!file) return reject(pickerResultError(source, result?.tempFiles, file, 'NO_FILE_EMPTY_LIST'));
-        if (typeof file.tempFilePath !== 'string' || !file.tempFilePath) return reject(pickerResultError(source, result?.tempFiles, file, 'NO_FILE_PATH_MISSING'));
-        resolve({ path: file.tempFilePath, name: '相册图片', size: file.size, source, reportedType: result.type });
-      }, fail: error => reject(pickerFailure(error, '无法从相册选择图片，请从聊天以文件形式导入原始 RAW。')),
+    return new Promise((resolve, reject) => wx.chooseMedia({ count, mediaType: ['image'], sourceType: ['album'], sizeType: ['original'],
+      success: resolve, fail: error => reject(pickerFailure(error, '无法从相册选择图片，请从聊天以文件形式导入原始 RAW。')),
     }));
   }
   if (!['chat-file', 'chat-image', 'chat-all'].includes(source) || typeof wx.chooseMessageFile !== 'function' || !wx.canIUse('chooseMessageFile')) {
     return Promise.reject(new QuickViewError('API_UNAVAILABLE', '当前微信无法从聊天选择，请升级微信后重试。'));
   }
-  return new Promise((resolve, reject) => wx.chooseMessageFile({ count: 1, type: source === 'chat-file' ? 'file' : source === 'chat-image' ? 'image' : 'all',
+  return new Promise((resolve, reject) => wx.chooseMessageFile({ count, type: source === 'chat-file' ? 'file' : source === 'chat-image' ? 'image' : 'all',
     ...(source === 'chat-file' ? { extension: [...RAW_EXTENSIONS, 'psd', 'psb', 'tif', 'tiff', 'ai', 'svg', 'jpg', 'jpeg', 'png'] } : {}),
-    success: result => {
-      const file = result?.tempFiles?.[0];
-      if (!file) return reject(pickerResultError(source, result?.tempFiles, file, 'NO_FILE_EMPTY_LIST'));
-      if (typeof file.path !== 'string' || !file.path) return reject(pickerResultError(source, result?.tempFiles, file, 'NO_FILE_PATH_MISSING'));
-      resolve({ path: file.path, name: nameOnly(typeof file.name === 'string' && file.name ? file.name : file.path), size: file.size,
-        ...(source !== 'chat-file' ? { source, reportedType: file.type } : {}) });
-    },
-    fail: error => {
-      reject(pickerFailure(error, '无法从微信聊天选择文件或图片。'));
-    },
+    success: resolve, fail: error => reject(pickerFailure(error, '无法从微信聊天选择文件或图片。')),
   }));
+}
+
+export function chooseDesignFile(source: ImportSource = 'chat-file'): Promise<ChosenFile> {
+  return nativeSelection(source, 1).then(result => {
+    const file = result?.tempFiles?.[0];
+    if (!file) throw pickerResultError(source, result?.tempFiles, file, 'NO_FILE_EMPTY_LIST');
+    const path = source === 'album' ? file.tempFilePath : file.path;
+    if (typeof path !== 'string' || !path) throw pickerResultError(source, result?.tempFiles, file, 'NO_FILE_PATH_MISSING');
+    if (source === 'album') return { path, name: '相册图片', size: file.size, source, reportedType: result.type };
+    const name = (typeof file.name === 'string' && file.name ? file.name : path).split(/[\\/]/).pop()!.slice(0, 200);
+    return { path, name, size: file.size, ...(source !== 'chat-file' ? { source, reportedType: file.type } : {}) };
+  });
+}
+
+/** Metadata only. Capacity and partial rejection are reported to the queue UI. */
+export function chooseDesignFiles(source: ImportSource = 'chat-all', count = MAX_SELECTED_ITEMS): Promise<ChosenFiles> {
+  if (!Number.isSafeInteger(count) || count < 1 || count > MAX_SELECTED_ITEMS) {
+    return Promise.reject(new QuickViewError('SELECTION_CAPACITY', '最多选择 9 项，请按剩余容量添加。'));
+  }
+  return nativeSelection(source, count).then(result => {
+    const list = result?.tempFiles, length = list?.length;
+    if (!Number.isSafeInteger(length) || !length || length! < 0) throw pickerResultError(source, list, undefined, 'NO_FILE_EMPTY_LIST');
+    const files: ChosenFile[] = [];
+    let rejected = 0, overflow = Math.max(0, length! - 256);
+    for (let index = 0; index < Math.min(length!, 256); index++) {
+      const file = list![index];
+      const path = source === 'album' ? file?.tempFilePath : file?.path;
+      if (typeof path !== 'string' || !path.trim() || /[\x00-\x1f\x7f]/.test(path)) { rejected++; continue; }
+      if (files.length >= count) { overflow++; continue; }
+      const rawName = source === 'album' ? '相册图片 ' + (index + 1) : typeof file.name === 'string' && file.name ? file.name : path;
+      const name = rawName.split(/[\\/]/).pop()!.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 200) || '未命名文件';
+      const reportedType = source === 'album' ? result.type : file.type;
+      files.push({ path, name, source, size: Number.isSafeInteger(file.size) && file.size >= 0 ? file.size : 0,
+        ...(typeof reportedType === 'string' ? { reportedType } : {}) });
+    }
+    if (!files.length) throw pickerResultError(source, list, list![0], 'NO_FILE_PATH_MISSING');
+    return { files, rejected, overflow };
+  });
 }
 
 function importNote(file: ChosenFile, format: string, size: number): string {
