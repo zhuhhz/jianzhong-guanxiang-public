@@ -6,11 +6,11 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { runInNewContext } from 'node:vm';
 import { parseArgs } from 'node:util';
-import { transformSync } from 'esbuild';
+import { transformSync, buildSync } from 'esbuild';
 import { SaxesParser } from 'saxes';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const { values } = parseArgs({ options: { source: { type: 'string', default: root }, out: { type: 'string' }, scenario: { type: 'string' } } });
+const { values } = parseArgs({ options: { source: { type: 'string', default: root }, out: { type: 'string' }, scenario: { type: 'string' }, thumbnail: { type: 'string' } } });
 const source = resolve(values.source), evidence = join(root, 'test-results');
 mkdirSync(evidence, { recursive: true });
 const out = values.out ? resolve(values.out) : mkdtempSync(join(evidence, 'ui-layout-'));
@@ -53,12 +53,27 @@ function render(node, scope) {
 const nativeStyle = 'wx-button{display:block;box-sizing:border-box;text-align:center;border-radius:4px;position:relative;overflow:hidden;cursor:pointer;font-size:17px;line-height:1.4}wx-button:not([size=mini]){margin-left:auto;margin-right:auto;width:184px}wx-button[size=mini]{font-size:16px;line-height:2;padding:0 .75em;width:auto}';
 const css = inputs.wxss.replace(/([^{}]+)\{/g, (all, selectors) => selectors.replace(/(^|[\s,>+~])(button|view|text)(?=[\s.#[:>+~,]|$)/g, (_, space, tag) => space + ({ button: 'wx-button', view: 'div', text: 'span' })[tag]) + '{')
   .replace(/(-?[\d.]+)rpx/g, 'calc($1 * 100vw / 750)');
-const testStyle = 'html,body{margin:0;padding:0;font-family:Arial,"Microsoft YaHei",sans-serif}*{animation:none!important;transition:none!important}.selection-scroll,.preview-notes,.preview-content,.stage-message-scroll{overflow-y:auto}.selected-filters{overflow-x:auto}img.preview-image{display:block;object-fit:contain}';
+const testStyle = 'html,body{margin:0;padding:0;font-family:Arial,"Microsoft YaHei",sans-serif}*{animation:none!important;transition:none!important}.selection-scroll,.preview-notes,.preview-content,.stage-message-scroll{overflow-y:auto}.selected-filters{overflow-x:auto}img[mode="aspectFit"]{display:block;object-fit:contain}';
 const viewports = [[320,568],[375,667],[390,844],[430,932],[768,1024],[1024,768],[1024,1366],[1440,900],[240,568],[650,480],[1440,400]];
 const scenarios = ['home','grid','search','filter','preview-landscape','preview-portrait','tools','details','loading','error','export','theme','delete'];
+scenarios.push('share');
 if (values.scenario && !scenarios.includes(values.scenario)) throw new Error('Unknown UI scenario.');
 const items = Array.from({ length: 9 }, (_, index) => ({ id: 'fixture-' + index, name: ['很长的文件名用于布局检查', '景色', '封面'][index % 3].repeat(8) + ['.psd','.arw','.tif'][index % 3], path: '/layout-fixture/' + index, size: 1024,
   category: ['PSD / PSB','RAW','TIFF'][index % 3], formatLabel: ['PSD','RAW','TIFF'][index % 3], thumbnailPath: '', status: '待预览', source: 'chat-all' }));
+let thumbnailFixture;
+if (values.thumbnail) {
+  const bytes = readFileSync(resolve(values.thumbnail));
+  if (bytes.length > 512 * 1024) throw new Error('Supplied JPEG exceeds the 512 KiB thumbnail fixture budget.');
+  // Reuse the existing bounded marker checker rather than adding another image decoder.
+  const compiled = buildSync({ entryPoints: [join(root,'src/core/photoshop-thumbnail.ts')], bundle: true, platform: 'node', format: 'cjs', write: false });
+  const module = { exports: {} };
+  runInNewContext(compiled.outputFiles[0].text, { module, exports: module.exports });
+  const size = module.exports.checkJpegHeader(bytes);
+  if (Math.max(size.width,size.height) > 1024 || size.width * size.height > 262144) throw new Error('Supplied JPEG exceeds the thumbnail pixel budget.');
+  items[0].thumbnailPath = 'data:image/jpeg;base64,' + bytes.toString('base64');
+  thumbnailFixture = { source: 'SUPPLIED_LOCAL_JPEG', sha256: createHash('sha256').update(bytes).digest('hex'), bytes: bytes.length, ...size,
+    otherCards: 'SYNTHETIC_METADATA_PLACEHOLDERS', nativeImageComponent: 'NOT_RUN' };
+}
 function fixture(scenario, theme) {
   const data = { ...definition.data, theme, limitsOpen: true, selectedItems: items, visibleItems: items, selectedCount: 9, selectedQuery: '', selectedCategory: '全部',
     fileFacts: [{ label: '识别格式', value: 'PSD' }, { label: '图像画布', value: '6000 × 4000 px' }] };
@@ -75,7 +90,47 @@ function fixture(scenario, theme) {
   if (scenario === 'loading') Object.assign(data, { busy: true, busyText: '正在本地解析…', busyHint: '正在生成设计稿预览', previewPath: '', canSave: false, canNative: false });
   if (scenario === 'error') Object.assign(data, { previewPath: '', canSave: false, canNative: false, canViewRawJpeg: false, errorMessage: '临时预览已失效，请重新选择文件。'.repeat(3) });
   if (scenario === 'export') Object.assign(data, { busy: true, exportMode: 'native', nativeState: 'GENERATING', nativeProgress: 40, busyText: '正在生成原尺寸 PNG…' });
+  if (scenario === 'share') Object.assign(data, { busy: true, busyText: '正在打开图片分享…', previewToolsOpen: false, exportMode: '' });
   return data;
+}
+function inspectHome() {
+  const home = document.querySelector('.home');
+  if (!home) return { issues: [], metrics: null };
+  const issues = [], bounds = home.getBoundingClientRect(), style = getComputedStyle(home);
+  const contentWidth = bounds.width - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+  const buttons = [...home.querySelectorAll('.choose,.choose-hint')];
+  const buttonMetrics = buttons.map(element => {
+    const box = element.getBoundingClientRect(), css = getComputedStyle(element), range = document.createRange();
+    range.selectNodeContents(element); const text = range.getBoundingClientRect();
+    const lineHeight = parseFloat(css.lineHeight);
+    return { width: box.width, height: box.height, centerX: box.left + box.width / 2,
+      centerOffset: box.left + box.width / 2 - (bounds.left + bounds.width / 2), viewportRatio: box.width / innerWidth, contentRatio: box.width / contentWidth,
+      textHeight: text.height, lineHeight, textWrapped: Number.isFinite(lineHeight) && text.height > lineHeight + 2,
+      textClipped: text.left < box.left + parseFloat(css.paddingLeft) - 1 || text.right > box.right - parseFloat(css.paddingRight) + 1 || element.scrollWidth > element.clientWidth + 1 };
+  });
+  if (buttonMetrics.length !== 2) issues.push('home-selection-buttons-missing');
+  if (buttonMetrics.length === 2 && Math.abs(buttonMetrics[0].width-buttonMetrics[1].width)>1) issues.push('home-buttons-different-width');
+  if (buttonMetrics.length === 2 && Math.abs(buttonMetrics[0].height-buttonMetrics[1].height)>1) issues.push('home-buttons-different-height');
+  if (buttonMetrics.some(button=>Math.abs(button.centerX-(bounds.left+bounds.width/2))>1)) issues.push('home-buttons-not-centered');
+  if (innerWidth >= 320 && buttonMetrics.some(button=>button.width>221 || button.contentRatio>=.9)) issues.push('home-buttons-too-wide');
+  if (innerWidth >= 320 && buttonMetrics.some(button=>button.width<189)) issues.push('home-buttons-too-narrow');
+  if (buttonMetrics.some(button=>button.height<44 || button.height>48)) issues.push('home-buttons-height-outside-contract');
+  if (buttonMetrics.some(button=>button.textWrapped||button.textClipped)) issues.push('home-button-text-wrapped-or-clipped');
+  const formatCard = home.querySelector('.formats'), shadow = formatCard ? getComputedStyle(formatCard).boxShadow : 'none';
+  if (shadow === 'none') issues.push('home-formats-shadow-missing');
+  const box = selector => home.querySelector(selector)?.getBoundingClientRect();
+  const icon = box('.brand-icon'), title = box('.title'), subtitle = box('.subtitle'), wordmark = box('.wordmark'), github = box('.github-entry'), theme = box('.theme-trigger'), topbar = box('.home-topbar');
+  const titleStyle = home.querySelector('.title') ? getComputedStyle(home.querySelector('.title')) : null;
+  if (!icon || Math.abs(icon.width-43)>1 || Math.abs(icon.height-50)>1) issues.push('home-brand-icon-size-changed');
+  if (!titleStyle || Math.abs(parseFloat(titleStyle.fontSize)-32)>.1 || Number(titleStyle.fontWeight)!==650) issues.push('home-brand-title-style-changed');
+  if (!topbar || !icon || !title || !subtitle || icon.top<topbar.bottom-1 || title.top<icon.bottom-1 || subtitle.top<title.bottom-1) issues.push('home-brand-order-changed');
+  if (!wordmark || !github || !theme || Math.abs(github.left-wordmark.left)>1 || github.top<wordmark.bottom-1 || github.right>theme.left+1) issues.push('home-github-theme-position-changed');
+  const formatsBounds = formatCard?.getBoundingClientRect();
+  return { issues, metrics: { contentWidth, contentHeight: bounds.height, buttons: buttonMetrics, formatsShadow: shadow,
+    formats: formatsBounds ? { top: formatsBounds.top, bottom: formatsBounds.bottom, height: formatsBounds.height } : null,
+    brandIcon: icon ? { left: icon.left, top: icon.top, width: icon.width, height: icon.height } : null,
+    title: titleStyle ? { fontSize: parseFloat(titleStyle.fontSize), fontWeight: Number(titleStyle.fontWeight), top: title.top } : null,
+    github: github ? { left: github.left, top: github.top } : null, theme: theme ? { left: theme.left, top: theme.top } : null } };
 }
 const browserScript = data => `window.wx={nextTick:done=>requestAnimationFrame(done)};window.Page=d=>window.definition=d;window.require=()=>({});${code}\nwindow.page={...definition,data:${JSON.stringify(data)},setData(update,done){Object.assign(this.data,update);if(update.stageStyle!==undefined)document.querySelector('.stage')?.setAttribute('style',update.stageStyle);done?.()},createSelectorQuery(){const selected=[];return {select(s){selected.push(s);return this},boundingClientRect(){return this},fields(){return this},exec(done){done(selected.map(s=>{const e=document.querySelector(s);if(!e)return null;const r=e.getBoundingClientRect();return {left:r.left,top:r.top,width:r.width,height:r.height,'min-height':getComputedStyle(e).minHeight}}))}}}};page.scheduleDetail=()=>{};if(page.data.previewPath){page.previewFrame={path:page.data.previewPath,width:page.data.layoutWidth,height:page.data.layoutHeight};page.fitPreviewFrame()}`;
 
@@ -103,12 +158,12 @@ try {
     writeFileSync(html,'<!doctype html><html><meta charset="utf-8"><style>'+nativeStyle+testStyle+css+'</style><body>'+render(tree.children.find(n=>typeof n!=='string'),data)+'<script>'+browserScript(data).replace(/<\/script/gi,'<\\/script')+'</script></body></html>');
     await send('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false});
     await send('Page.navigate',{url:pathToFileURL(html).href}); await delay(100);
-    const inspected=await send('Runtime.evaluate',{returnByValue:true,expression:`JSON.stringify((()=>{const bad=[];const rect=s=>document.querySelector(s)?.getBoundingClientRect();const inside=(r)=>r&&r.left>=-1&&r.right<=innerWidth+1&&r.top>=-1&&r.bottom<=innerHeight+1;const visible=e=>e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0;const scroll=document.querySelector('.selection-scroll');if(document.documentElement.scrollWidth>innerWidth+1)bad.push('page-horizontal-overflow');if(scroll&&scroll.scrollWidth>scroll.clientWidth+1)bad.push('grid-horizontal-overflow');const cards=[...document.querySelectorAll('.selection-card')].map(e=>e.getBoundingClientRect());if(cards.length){if(cards.some(r=>Math.abs(r.width-r.height)>1||r.width>211))bad.push('grid-card-size');const columns=new Set(cards.map(r=>Math.round(r.left))).size;if(columns!==(innerWidth<320?2:3))bad.push('grid-columns');if(!inside(rect('.selection-footer')))bad.push('grid-footer-outside');const heading=rect('.selection-heading'),back=rect('.selection-back'),theme=rect('.selection-theme');if(back.right>heading.left+1||heading.right>theme.left+1)bad.push('grid-header-overlap')}const home=rect('.home');if(home&&home.width>641)bad.push('home-unbounded-width');const stage=rect('.stage');if(stage&&(!inside(stage)||stage.height<1))bad.push('stage-outside');const save=rect('.save-slot');if(save&&!inside(save))bad.push('save-outside');const tools=[...document.querySelectorAll('.toolbar wx-button')].filter(visible).map(e=>e.getBoundingClientRect());if(tools.some(r=>r.left<0||r.right>innerWidth+1))bad.push('toolbar-outside');const position=rect('.selected-navigation > span');if(position&&position.height>25)bad.push('file-position-wrapped');const zoom=rect('.zoom-value');if(zoom&&zoom.width<28)bad.push('zoom-label-squeezed');for(const cls of ['.theme-sheet','.preview-details-sheet','.export-panel']){const r=rect(cls);if(r&&!inside(r))bad.push(cls+'-outside')}const cancel=document.querySelector('.export-panel wx-button');if(cancel&&!inside(cancel.getBoundingClientRect())&&document.querySelector('.export-panel').scrollHeight<=document.querySelector('.export-panel').clientHeight)bad.push('cancel-unreachable');return {issues:bad,viewport:[innerWidth,innerHeight],cardWidth:cards[0]?.width,stage:stage?{width:stage.width,height:stage.height}:null,frameStyle:window.page.data.stageStyle}})())`});
+    const inspected=await send('Runtime.evaluate',{returnByValue:true,expression:`JSON.stringify((()=>{const bad=[];const rect=s=>document.querySelector(s)?.getBoundingClientRect();const inside=(r)=>r&&r.left>=-1&&r.right<=innerWidth+1&&r.top>=-1&&r.bottom<=innerHeight+1;const visible=e=>e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0;const scroll=document.querySelector('.selection-scroll');if(document.documentElement.scrollWidth>innerWidth+1)bad.push('page-horizontal-overflow');if(scroll&&scroll.scrollWidth>scroll.clientWidth+1)bad.push('grid-horizontal-overflow');const cards=[...document.querySelectorAll('.selection-card')].map(e=>e.getBoundingClientRect());if(cards.length){if(cards.some(r=>Math.abs(r.width-r.height)>1||r.width>211))bad.push('grid-card-size');const columns=new Set(cards.map(r=>Math.round(r.left))).size;if(columns!==(innerWidth<320?2:3))bad.push('grid-columns');if(!inside(rect('.selection-footer')))bad.push('grid-footer-outside');const heading=rect('.selection-heading'),back=rect('.selection-back'),theme=rect('.selection-theme');if(back.right>heading.left+1||heading.right>theme.left+1)bad.push('grid-header-overlap')}const home=rect('.home');if(home&&home.width>641)bad.push('home-unbounded-width');const stage=rect('.stage');if(stage&&(!inside(stage)||stage.height<1))bad.push('stage-outside');const save=rect('.save-slot');if(save&&!inside(save))bad.push('save-outside');const tools=[...document.querySelectorAll('.toolbar wx-button')].filter(visible).map(e=>e.getBoundingClientRect());if(tools.some(r=>r.left<0||r.right>innerWidth+1))bad.push('toolbar-outside');const position=rect('.selected-navigation > span');if(position&&position.height>25)bad.push('file-position-wrapped');const zoom=rect('.zoom-value');if(zoom&&zoom.width<28)bad.push('zoom-label-squeezed');for(const cls of ['.theme-sheet','.preview-details-sheet','.export-panel']){const r=rect(cls);if(r&&!inside(r))bad.push(cls+'-outside')}const cancel=document.querySelector('.export-panel wx-button');if(cancel&&!inside(cancel.getBoundingClientRect())&&document.querySelector('.export-panel').scrollHeight<=document.querySelector('.export-panel').clientHeight)bad.push('cancel-unreachable');const homeCheck=(${inspectHome.toString()})();bad.push(...homeCheck.issues);const thumbnailMetrics=[...document.querySelectorAll('img.selection-thumbnail')].map(e=>({width:e.naturalWidth,height:e.naturalHeight,loaded:e.complete&&e.naturalWidth>0}));if(thumbnailMetrics.some(e=>!e.loaded||Math.max(e.width,e.height)>1024||e.width*e.height>262144))bad.push('supplied-thumbnail-invalid');const sharing=window.page.data.busyText==='正在打开图片分享…';const shareMetrics=sharing?{busyText:window.page.data.busyText,busy:window.page.data.busy,saveDisabled:!!document.querySelector('.save-button[disabled]'),statusVisible:[...document.querySelectorAll('.detail-loading')].some(e=>e.textContent.includes(window.page.data.busyText)),nativeShareMenu:'NOT_RUN'}:null;if(shareMetrics&&(!shareMetrics.saveDisabled||!shareMetrics.statusVisible))bad.push('share-state-feedback-missing');return {issues:bad,homeMetrics:homeCheck.metrics,shareMetrics,thumbnailMetrics,viewport:[innerWidth,innerHeight],cardWidth:cards[0]?.width,stage:stage?{width:stage.width,height:stage.height}:null,frameStyle:window.page.data.stageStyle}})())`});
     const actual=JSON.parse(inspected.result.value);
     writeFileSync(join(out,id+'.png'),Buffer.from((await send('Page.captureScreenshot',{format:'png'})).data,'base64'));
     results.push({id,theme,scenario,...actual});
   }
-  const report={environment:'DESKTOP_LAYOUT_WITH_NATIVE_BUTTON_DEFAULTS_NOT_WECHAT_RUNTIME',source,sourceHashes:Object.fromEntries(Object.entries(inputs).map(([key,value])=>[key,createHash('sha256').update(value).digest('hex')])),cases:results.length,failed:results.filter(r=>r.issues.length).length,results};
+  const report={environment:'DESKTOP_LAYOUT_WITH_NATIVE_BUTTON_DEFAULTS_NOT_WECHAT_RUNTIME',source,thumbnailFixture,sourceHashes:Object.fromEntries(Object.entries(inputs).map(([key,value])=>[key,createHash('sha256').update(value).digest('hex')])),cases:results.length,failed:results.filter(r=>r.issues.length).length,results};
   writeFileSync(join(out,'results.json'),JSON.stringify(report,null,2));
   console.log(JSON.stringify({output:out,cases:report.cases,failed:report.failed,failures:results.filter(r=>r.issues.length).map(({id,issues})=>({id,issues}))},null,2));
   if(report.failed)process.exitCode=1;

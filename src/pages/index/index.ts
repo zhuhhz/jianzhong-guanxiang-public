@@ -1,4 +1,5 @@
 import { MAX_SELECTED_ITEMS, appendSelected, filterSelected, categoryFor, type SelectedItem } from '../../core/selected-files';
+import { prepareSelectionThumbnail, type SelectionThumbnail } from '../../platform/selection-thumbnails';
 import { chooseDesignFile, chooseDesignFiles, preparePreview, openAiDocument, sharePdfDocument, sharePreparedImage, savePng, saveNativePng, previewRawJpeg, saveRawJpeg, cleanupPreview, discardGeneratedPng, startSvgPlayback, type ChosenFile, type PhotoshopDetail, type PreparedPreview, type ImportSource } from '../../platform/wechat';
 import { LIMITS, QuickViewError } from '../../core/shared';
 import { photoshopViewport, rawPixelZoom, type ViewRect } from './photoshop-viewport';
@@ -136,6 +137,11 @@ Page({
   selectionVersion: 0,
   gridSerial: 0,
   thumbnailFailures: new Map<string, string>(),
+  thumbnails: new Map<string, SelectionThumbnail & { identity: string }>(),
+  thumbnailAttempts: new Map<string, string>(),
+  thumbnailVersion: 0,
+  thumbnailTask: undefined as Promise<void> | undefined,
+  thumbnailSuspended: false,
   backGuardVersion: 0,
   backGuardClosing: false,
   backGuardReturn: undefined as { target: 'preview' | 'grid'; session: number } | undefined,
@@ -382,6 +388,8 @@ Page({
   },
 
   handleMemoryWarning() {
+    this.thumbnailSuspended = true;
+    this.releaseSelectionThumbnails();
     if (this.disposed || !this.data.hasFile) return Promise.resolve();
     if (this.memoryRecovery) return this.memoryRecovery;
     this.stopSvgAnimation();
@@ -437,6 +445,7 @@ Page({
 
   onShow() {
     this.hidden = false;
+    this.scheduleSelectionThumbnails();
     this.updateScreenAwake();
     const chatFile = typeof getApp === 'function' && getApp<{ takeChatFile?: () => ChosenFile | 'unavailable' | undefined }>().takeChatFile?.();
     if (chatFile) {
@@ -490,6 +499,7 @@ Page({
   },
 
   onHide() {
+    this.thumbnailVersion++;
     this.stopSvgAnimation();
     this.hidden = true;
     this.frameVersion++;
@@ -510,6 +520,7 @@ Page({
     this.stopSvgAnimation();
     this.svgAnimation = undefined;
     this.disposed = true;
+    this.releaseSelectionThumbnails();
     this.backGuardVersion++;
     this.backGuardReturn = undefined;
     this.frameVersion++;
@@ -567,34 +578,82 @@ Page({
     try { wx.restartMiniProgram({ path: 'pages/index/index', fail }); } catch { fail(); }
   },
 
-  updateSelected(items?: SelectedItem[]) {
+  updateSelected(items?: SelectedItem[], retired: SelectionThumbnail[] = []) {
     items ||= this.data.selectedItems;
-    // Only original, local JPG/PNG candidates reach the native image component.
-    // Its error callback removes the thumbnail, never the file or parser status.
+    for (const [id, entry] of this.thumbnails) {
+      if (!items.some(item => item.id === id && this.thumbnailIdentity(item) === entry.identity)) {
+        this.thumbnails.delete(id); retired.push(entry);
+      }
+    }
+    for (const [id, identity] of this.thumbnailAttempts) {
+      if (!items.some(item => item.id === id && this.thumbnailIdentity(item) === identity)) this.thumbnailAttempts.delete(id);
+    }
     for (const [id, path] of this.thumbnailFailures) {
-      if (!items.some(item => item.id === id && item.path === path)) this.thumbnailFailures.delete(id);
+      if (!items.some(item => item.id === id && this.thumbnailIdentity(item) === path)) this.thumbnailFailures.delete(id);
     }
     const visibleItems = filterSelected(items, this.data.selectedCategory, this.data.selectedQuery).map(item => {
       const extension = (item.name.match(/\.(jpe?g|png|ps[db])$/i)?.[1]
         || item.path.match(/\.(jpe?g|png)$/i)?.[1] || '').toUpperCase();
       const photo = item.category === '图片' && /^(?:JPE?G|PNG)$/.test(extension);
-      const local = /^(?:wxfile:\/\/|http:\/\/tmp\/|[A-Za-z]:[\\/]|\/(?!\/))/.test(item.path);
-      return { ...item, thumbnailPath: photo && local && this.thumbnailFailures.get(item.id) !== item.path ? item.path : '',
+      const entry = this.thumbnails.get(item.id);
+      return { ...item, thumbnailPath: entry?.identity === this.thumbnailIdentity(item) ? entry.path : '',
         formatLabel: item.category === 'PSD / PSB' ? extension === 'PSB' ? 'PSB' : 'PSD'
           : photo ? extension === 'PNG' ? 'PNG' : 'JPG' : item.category === '其他' ? '文件' : item.category };
     });
     const activePosition = items.findIndex(item => item.id === this.data.activeItemId) + 1;
     this.setData({ selectedItems: items, selectedCount: items.length, activePosition,
-      visibleItems, ...(!items.length ? { selectionGridOpen: false, selectionPanel: '' as const, gridBackSessions: [] } : {}) });
+      visibleItems, ...(!items.length ? { selectionGridOpen: false, selectionPanel: '' as const, gridBackSessions: [] } : {}) }, () => {
+        if (retired.length) wx.nextTick(() => { for (const entry of retired) void entry.release(); });
+      });
     if (!items.length) this.updateBackGuard();
+    this.scheduleSelectionThumbnails();
+  },
+  thumbnailIdentity(item: SelectedItem) { return JSON.stringify([item.path, item.size, item.source || '', item.reportedType || '']); },
+  releaseSelectionThumbnails() {
+    this.thumbnailVersion++;
+    const retired = [...this.thumbnails.values()];
+    this.thumbnails.clear(); this.thumbnailAttempts.clear(); this.thumbnailFailures.clear();
+    if (!this.disposed) this.updateSelected(undefined, retired);
+    else for (const entry of retired) void entry.release();
+  },
+  scheduleSelectionThumbnails() {
+    const active = () => !this.disposed && !this.hidden && !this.thumbnailSuspended && this.data.selectionGridOpen
+      && !this.data.hasFile && !this.data.busy && !this.data.selectionBusy;
+    if (!active() || this.thumbnailTask) return;
+    const version = this.thumbnailVersion;
+    const pending = this.data.selectedItems.filter(item => this.thumbnailAttempts.get(item.id) !== this.thumbnailIdentity(item));
+    if (!pending.length) return;
+    const task = (async () => {
+      await Promise.all([this.prepareTask, this.exportTask, this.nativeTask, this.deliveryTask, this.detailTask, this.memoryRecovery].map(task => task?.catch(() => {})));
+      for (const item of pending) {
+        if (!active() || version !== this.thumbnailVersion) break;
+        const identity = this.thumbnailIdentity(item);
+        const current = () => active() && version === this.thumbnailVersion
+          && this.data.selectedItems.some(next => next.id === item.id && this.thumbnailIdentity(next) === identity);
+        if (!current()) continue;
+        this.thumbnailAttempts.set(item.id, identity);
+        let thumbnail: SelectionThumbnail | undefined;
+        try { thumbnail = await prepareSelectionThumbnail(item, current); } catch { /* Optional, never a file-open error. */ }
+        if (!current()) {
+          await thumbnail?.release();
+          if (this.thumbnailAttempts.get(item.id) === identity) this.thumbnailAttempts.delete(item.id);
+          continue;
+        }
+        if (thumbnail) { this.thumbnails.set(item.id, { ...thumbnail, identity }); this.updateSelected(); }
+      }
+    })().catch(() => {});
+    this.thumbnailTask = task;
+    void task.finally(() => { if (this.thumbnailTask === task) this.thumbnailTask = undefined; this.scheduleSelectionThumbnails(); });
   },
   showSelectionGrid() {
     if (this.disposed || this.data.busy || this.data.selectionBusy || !this.data.selectedCount) return;
     if (this.data.hasFile) this.backToHome();
-    this.setData({ selectionGridOpen: true, gridBackSessions: [++this.gridSerial], selectionPanel: '', themePickerOpen: false }, () => this.updateBackGuard());
+    this.thumbnailSuspended = false;
+    this.setData({ selectionGridOpen: true, gridBackSessions: [++this.gridSerial], selectionPanel: '', themePickerOpen: false }, () => { this.updateBackGuard(); this.scheduleSelectionThumbnails(); });
   },
   closeSelectionGrid() {
     if (this.disposed || this.data.hasFile || this.data.busy || this.data.selectionBusy) return;
+    this.thumbnailVersion++;
     this.setData({ selectionGridOpen: false, gridBackSessions: [], selectionPanel: '' }, () => this.updateBackGuard());
   },
   onSelectionGridBack(event: WechatMiniprogram.CustomEvent) {
@@ -646,8 +705,10 @@ Page({
   },
   onSelectionThumbnailError(event: WechatMiniprogram.CustomEvent) {
     const { id, path } = event.currentTarget.dataset;
-    if (this.disposed || !this.data.selectedItems.some(item => item.id === id && item.path === path)) return;
-    this.thumbnailFailures.set(id, path); this.updateSelected();
+    const entry = this.thumbnails.get(id);
+    if (this.disposed || !entry || entry.path !== path) return;
+    this.thumbnails.delete(id);
+    this.thumbnailFailures.set(id, entry.identity); this.updateSelected(undefined, [entry]);
   },
   showSelectedInfo(event: WechatMiniprogram.TouchEvent) {
     const item = this.data.selectedItems.find(item => item.id === event.currentTarget.dataset.id);
@@ -668,6 +729,7 @@ Page({
     if (this.disposed || this.data.busy || this.data.selectionBusy) return;
     const remaining = MAX_SELECTED_ITEMS - this.data.selectedItems.length;
     if (!remaining) { wx.showToast({ title: '已满 9 项，请先移除', icon: 'none' }); return; }
+    this.thumbnailVersion++;
     const version = ++this.selectionVersion;
     try {
       // Invoke the native picker directly inside the user tap stack.
@@ -690,7 +752,7 @@ Page({
         this.reportError(error); this.showFileReadError();
       }
     } finally {
-      if (!this.disposed && version === this.selectionVersion) this.setData({ selectionBusy: false, busy: false, busyText: '' });
+      if (!this.disposed && version === this.selectionVersion) { this.setData({ selectionBusy: false, busy: false, busyText: '' }); this.scheduleSelectionThumbnails(); }
     }
   },
   openSelectedTap(event: WechatMiniprogram.TouchEvent) { return this.openSelected(event.currentTarget.dataset.id); },
@@ -724,6 +786,7 @@ Page({
   },
   async chooseFile(input: ImportSource | ChosenFile = 'chat-file', selectedId?: string) {
     if (this.data.busy || this.disposed) return;
+    this.thumbnailVersion++;
     const fromPicker = typeof input === 'string';
     const jobId = ++this.jobId;
     let readFailed = false;
@@ -744,7 +807,7 @@ Page({
       this.svgAnimation = undefined;
       this.setData({ busyText: '正在准备文件…' });
       // A cancelled prepare can still own the shared native Canvas until its I/O settles.
-      const previousTasks = [this.prepareTask, this.exportTask, this.nativeTask, this.deliveryTask];
+      const previousTasks = [this.prepareTask, this.exportTask, this.nativeTask, this.deliveryTask, this.thumbnailTask];
       await Promise.all([...previousTasks.map(task => task?.catch(() => {})), this.clearDetail()]);
       if (this.disposed || jobId !== this.jobId) return;
       this.exportPath = '';
@@ -1022,7 +1085,7 @@ Page({
       format: '', dimensions: '', colorInfo: '', fileFacts: [], previewPath: '', stageStyle: '', originalImage: '', canRawJpeg: false, canViewRawJpeg: false, rawJpegSize: '', rawJpegInline: false, pixelPreview: false, viewportMounted: true, isDocument: false, canShareDocument: false, canShareImage: false,
       canSave: false, canPlaySvg: false, previewAtOriginalSize: false, canNative: false, nativeState: 'IDLE', nativeProgress: 0,
       errorMessage: '', errorCode: '', pickerDiagnostic: '', canRetryChatFile: false, canRestartPicker: false, memoryNotice: '', warnings: [], importantWarnings: [], previewDetailsOpen: false, previewToolsOpen: false,
-      zoom: 1, zoomCommand: 1, zoomLabel: '100%' }, () => this.updateBackGuard());
+      zoom: 1, zoomCommand: 1, zoomLabel: '100%' }, () => { this.updateBackGuard(); this.scheduleSelectionThumbnails(); });
     this.updateScreenAwake();
     this.offerUpdate();
     void cleanupPreview().catch(() => {});

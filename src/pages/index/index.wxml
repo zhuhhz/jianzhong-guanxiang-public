@@ -26,7 +26,7 @@
       <view class="format-row"><text class="format-tag">PSD</text><text class="format-description">局部高清 · 原尺寸 PNG 保存（受限）</text></view>
       <view class="format-row"><text class="format-tag">PSB</text><text class="format-description">实验性预览 · 兼容范围有限</text></view>
       <view class="format-row"><text class="format-tag">TIFF</text><text class="format-description">Raw 局部高清 · PNG 保存</text></view>
-      <view class="format-row format-row-ai"><text class="format-tag">AI</text><text class="format-description">PDF 兼容预览 · 滚滚长江东逝水</text></view>
+      <view class="format-row format-row-ai"><text class="format-tag">AI</text><text class="format-description">PDF 兼容预览 · 仅支持部分 AI</text></view>
       <view class="format-row"><text class="format-tag">SVG</text><text class="format-description">图形与基础动画 · PNG 保存（受限）</text></view>
     </view>
     <view class="privacy"><text>本机解析 · 不修改原稿</text><text>AI 中的 PDF 转发由你主动发起</text></view>

@@ -72,6 +72,7 @@ function loadPage(overrides: Record<string, unknown> = {}, wxOverrides: Record<s
     } };
   runInNewContext(code, { Page: (value: Record<string, any>) => { definition = value; }, wx, Error, setTimeout, clearTimeout, getApp: wxOverrides.getApp,
     require: (id: string) => {
+      if (id === '../../platform/selection-thumbnails') return { prepareSelectionThumbnail: overrides.prepareSelectionThumbnail || (async () => undefined) };
       if (id === '../../core/selected-files') return selectedFiles;
       if (id === '../../core/shared') return { LIMITS, QuickViewError };
       if (id === './photoshop-viewport') return { photoshopViewport, rawPixelZoom };
@@ -2372,7 +2373,7 @@ test('grid previews return with filters and order intact and removing to one ite
   page.showSelectionGrid(); assert.equal(page.data.selectionGridOpen, true);
 });
 
-test('grid thumbnails use only original local JPG or PNG candidates and fail independently of preview status', async () => {
+test('grid thumbnails use only bounded approved results and fail independently of preview status', async () => {
   const files = [
     { ...selected, name: 'photo.JPG', path: 'wxfile://photo.jpg' },
     { ...selected, name: '相册图片 1', path: 'http://tmp/photo.png', source: 'album' },
@@ -2383,20 +2384,24 @@ test('grid thumbnails use only original local JPG or PNG candidates and fail ind
     { ...selected, name: 'renamed.jpg', path: '/chat/renamed.jpg' },
   ];
   const { page } = loadPage({ chooseDesignFiles: async () => ({ files, rejected: 0, overflow: 0 }),
+    prepareSelectionThumbnail: async (file: typeof selected) => [files[0].path, files[1].path, '/new-photo.png'].includes(file.path)
+      ? { path: '/thumb' + file.path, release: async () => {} } : undefined,
     preparePreview: () => assert.fail('Showing thumbnails must not call preparePreview') });
   await page.chooseChatFile();
-  assert.deepEqual(Array.from(page.data.visibleItems, (item: { thumbnailPath: string }) => item.thumbnailPath), [files[0].path, files[1].path, '', '', '', '', files[6].path]);
+  await waitFor(() => !page.thumbnailTask, 'bounded thumbnail queue');
+  assert.deepEqual(Array.from(page.data.visibleItems, (item: { thumbnailPath: string }) => item.thumbnailPath), ['/thumb' + files[0].path, '/thumb' + files[1].path, '', '', '', '', '']);
   const [a] = page.data.selectedItems;
-  page.onSelectionThumbnailError({ currentTarget: { dataset: { id: a.id, path: a.path } } });
+  page.onSelectionThumbnailError({ currentTarget: { dataset: { id: a.id, path: '/thumb' + a.path } } });
   assert.equal(page.data.visibleItems[0].thumbnailPath, ''); assert.equal(page.data.selectedItems[0].status, '待预览');
-  assert.equal(page.data.visibleItems[1].thumbnailPath, files[1].path);
+  assert.equal(page.data.visibleItems[1].thumbnailPath, '/thumb' + files[1].path);
   // Actual parser metadata wins over the filename hint, without ever using a derived preview file as a thumbnail.
   page.updateSelected(page.data.selectedItems.map((item: selectedFiles.SelectedItem, i: number) => i === 6 ? { ...item, category: 'RAW', status: '已成功预览' } : item));
   assert.equal(page.data.visibleItems[6].thumbnailPath, ''); assert.equal(page.data.visibleItems[6].formatLabel, 'RAW');
   page.updateSelected(page.data.selectedItems.map((item: selectedFiles.SelectedItem) => item.id === a.id ? { ...item, path: '/new-photo.png' } : item));
+  await waitFor(() => !page.thumbnailTask, 'replacement thumbnail');
   page.onSelectionThumbnailError({ currentTarget: { dataset: { id: a.id, path: a.path } } });
-  assert.equal(page.data.visibleItems[0].thumbnailPath, '/new-photo.png'); assert.equal(page.thumbnailFailures.size, 0);
-  page.onSelectionThumbnailError({ currentTarget: { dataset: { id: a.id, path: '/new-photo.png' } } });
+  assert.equal(page.data.visibleItems[0].thumbnailPath, '/thumb/new-photo.png'); assert.equal(page.thumbnailFailures.size, 0);
+  page.onSelectionThumbnailError({ currentTarget: { dataset: { id: a.id, path: '/thumb/new-photo.png' } } });
   page.removeSelected({ currentTarget: { dataset: { id: a.id } } }); assert.equal(page.thumbnailFailures.size, 0);
 });
 
@@ -2489,4 +2494,37 @@ test('pending native back arming ignores an obsolete level and a supported show-
   page.showSelectionGrid(); page.closeSelectionGrid();
   while (ticks.length) ticks.shift()!();
   assert.equal(page.data.backGuardOpen, false); assert.equal(page.data.selectionGridOpen, false);
+});
+
+test('thumbnail extraction is serial, cached across preview return, and cannot delay a new decode past its bounded cancellation', async () => {
+  let finish!: () => void, calls=0, parses=0, active=0, peak=0;
+  const released: string[] = [];
+  const { page } = loadPage({ chooseDesignFiles: async () => ({ files: [selected, { ...selected, path: '/b' }], rejected:0, overflow:0 }),
+    prepareSelectionThumbnail: async (file: typeof selected) => { calls++; peak=Math.max(peak,++active); if (calls===1) await new Promise<void>(resolve=>{finish=resolve}); active--; return { path:'/thumb'+file.path, release:async()=>{released.push(file.path)} }; },
+    preparePreview: async () => { parses++; return preview; } });
+  await page.chooseChatFile(); await waitFor(()=>!!finish,'thumbnail starts');
+  const opening=page.openSelected(page.data.selectedItems[1].id);
+  await new Promise(resolve=>setTimeout(resolve,0)); assert.equal(parses,0);
+  finish(); await opening; assert.equal(parses,1); assert.equal(peak,1); assert.deepEqual(released,[selected.path]);
+  page.backToHome(); await waitFor(()=>!page.thumbnailTask,'grid thumbnails finish');
+  assert.equal(page.thumbnails.size,2); const before=calls;
+  page.searchSelection({ detail:{value:'design'} }); page.filterSelection({currentTarget:{dataset:{category:'全部'}}});
+  await page.openSelected(page.data.selectedItems[0].id); page.backToHome(); await waitFor(()=>!page.thumbnailTask,'cached return');
+  assert.equal(calls,before); assert.equal(peak,1);
+  const removeId=page.data.selectedItems[1].id; page.removeSelected({currentTarget:{dataset:{id:removeId}}});
+  assert.equal(page.thumbnails.size,1); assert.ok(released.includes('/b'));
+  page.onUnload(); assert.equal(page.thumbnails.size,0);
+});
+
+test('thumbnail failures remain optional and a grid memory warning releases caches without restarting extraction', async () => {
+  let calls=0, releases=0;
+  const { page, modals }=loadPage({ chooseDesignFiles:async()=>({files:[selected,{...selected,path:'/bad'}],rejected:0,overflow:0}),
+    prepareSelectionThumbnail:async(file:typeof selected)=>{calls++;if(file.path==='/bad')throw new Error('Bad thumbnail');return{path:'/thumb-good',release:async()=>{releases++}}} });
+  await page.chooseChatFile(); await waitFor(()=>!page.thumbnailTask,'optional failures');
+  assert.equal(page.thumbnails.size,1); assert.equal(modals.length,0);
+  assert.ok(page.data.selectedItems.every((item:selectedFiles.SelectedItem)=>item.status==='待预览'));
+  await page.handleMemoryWarning(); await new Promise(resolve=>setTimeout(resolve,0));
+  assert.equal(page.thumbnails.size,0); assert.equal(releases,1); assert.equal(calls,2);
+  assert.ok(page.data.visibleItems.every((item:{thumbnailPath:string})=>!item.thumbnailPath));
+  await page.openSelected(page.data.selectedItems[1].id); assert.equal(page.data.format,'PSD');
 });
