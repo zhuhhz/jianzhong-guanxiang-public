@@ -124,7 +124,7 @@ button[disabled] { opacity: .45; }
 .theme-backdrop.preview-details-backdrop { align-items: flex-end; padding: 12px; padding-bottom: calc(12px + env(safe-area-inset-bottom)); }
 .preview-details-sheet { box-sizing: border-box; display: flex; flex-direction: column; width: 100%; max-width: 640px; height: 65vh; max-height: 520px; min-height: 120px; padding: 12px; border: 1px solid var(--border); border-radius: 16px; background: var(--surface); box-shadow: var(--raised-small); }
 .preview-details-header { display: flex; flex-shrink: 0; align-items: center; justify-content: space-between; min-height: 44px; border-bottom: 1px solid var(--border); font-size: 16px; font-weight: 600; }
-.details-close { display: flex; align-items: center; justify-content: center; width: 44px; height: 44px; margin: 0; background: transparent; color: var(--control); font-size: 24px; }
+.preview-details-header .details-close { display: flex; flex: 0 0 44px; align-items: center; justify-content: center; box-sizing: border-box; width: 44px; min-width: 44px; height: 44px; margin: 0; background: transparent; color: var(--control); font-size: 24px; }
 .preview-content { flex: 1; height: 0; min-height: 0; }
 .full-filename { padding: 12px 0; word-break: break-all; font-size: 14px; line-height: 1.6; }
 .file-fact { display: flex; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--border); font-size: 12px; line-height: 1.5; }
@@ -246,6 +246,7 @@ button[disabled] { opacity: .45; }
 .preview-page .selected-navigation button { box-sizing: border-box; width: auto; margin: 0; min-width: 44px; min-height: 44px; padding: 8px; background: var(--surface); color: var(--control); font-size: 12px; line-height: 20px; border: 1px solid var(--border); white-space: nowrap; }
 .selected-position { flex-shrink: 0; white-space: nowrap; }
 @media (max-width: 319px) {
+  .format-row-ai .format-description { white-space: normal; overflow: visible; text-overflow: clip; }
   .selection-heading { flex-wrap: wrap; gap: 0 6px; }
   .selection-title { font-size: 16px; }
   .selection-cell { width: 50%; }
