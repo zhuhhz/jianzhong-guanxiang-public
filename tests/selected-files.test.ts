@@ -23,7 +23,7 @@ test('five chat files and four album photos share the same nine-item capacity an
   const second = appendSelected(first.items, Array.from({ length: 4 }, (_, i) => file(`photo${i}.jpg`, 'album', `/album/${i}`)), nextId);
   assert.equal(MAX_SELECTED_ITEMS, 9); assert.equal(second.items.length, 9); assert.equal(second.overflow, 0);
   assert.deepEqual(second.items.slice(0, 5), first.items);
-  assert.ok(second.items.slice(5).every(item => item.category === '图片' && item.source === 'album'));
+  assert.ok(second.items.slice(5).every(item => item.category === '其他' && item.source === 'album'));
   assert.equal(first.items.length, 5);
 });
 
@@ -42,20 +42,22 @@ test('identical names at different paths and repeated handles are retained as in
   assert.equal(new Set(items.map(item => item.id)).size, 3);
 });
 
-test('name hints never turn an unparsed album image into RAW and parser-confirmed format overrides name hints', () => {
-  assert.equal(categoryFor(file('camera.ARW', 'album')), '图片');
+test('unconfirmed names and sources remain neutral and confirmed content alone determines categories', () => {
+  assert.equal(categoryFor(file('camera.ARW', 'album')), '其他');
   assert.equal(categoryFor(file('camera.ARW', 'album'), 'JPEG'), '图片');
   assert.equal(categoryFor(file('camera.ARW', 'album'), 'RAW'), 'RAW');
   assert.equal(categoryFor(file('renamed.PSD'), 'JPEG'), '图片');
   assert.equal(categoryFor(file('renamed.jpg'), 'PSD'), 'PSD / PSB');
-  for (const name of ['a.arw', 'b.CR2', 'c.cr3', 'd.nef', 'e.raf', 'f.dng']) assert.equal(categoryFor(file(name)), 'RAW');
+  for (const name of ['a.arw', 'b.CR2', 'c.cr3', 'd.nef', 'e.raf', 'f.dng']) assert.equal(categoryFor(file(name)), '其他');
   for (const [name, expected] of [['x.PSB', 'PSD / PSB'], ['x.tiff', 'TIFF'], ['x.AI', 'AI'], ['x.SVG', 'SVG'], ['x.jpeg', '图片'], ['unknown', '其他']]) {
-    assert.equal(categoryFor(file(name)), expected);
+    assert.equal(categoryFor(file(name)), '其他');
+    assert.equal(categoryFor(file('unreliable'), name.split('.').pop()), expected);
   }
 });
 
 test('category and case-insensitive filename search combine without changing filenames or removing hidden items', () => {
-  const items = appendSelected([], [file('Cover.PSD'), file('cover.JPG'), file('Poster.psb'), file('封面.png')], nextId).items;
+  const items = appendSelected([], [file('Cover.PSD'), file('cover.JPG'), file('Poster.psb'), file('封面.png')], nextId).items
+    .map((item, index) => ({ ...item, category: categoryFor(item, ['PSD', 'JPEG', 'PSB', 'PNG'][index]) }));
   const before = JSON.stringify(items);
   assert.deepEqual(filterSelected(items, '全部', ' COVER ').map(item => item.name), ['Cover.PSD', 'cover.JPG']);
   assert.deepEqual(filterSelected(items, 'PSD / PSB', 'cover').map(item => item.name), ['Cover.PSD']);

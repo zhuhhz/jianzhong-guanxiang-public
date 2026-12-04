@@ -1,4 +1,3 @@
-import { RAW_EXTENSIONS } from './files';
 import type { ChosenFile } from '../platform/wechat';
 
 export const MAX_SELECTED_ITEMS = 9;
@@ -8,16 +7,15 @@ export interface SelectedItem extends ChosenFile {
   id: string;
   category: string;
   status: SelectedStatus;
+  contentFormat?: string; // undefined: pending; empty: inspected but unconfirmed.
   error?: string;
 }
 
-/** Display hints only. A confirmed parser result takes precedence over the name. */
-export function categoryFor(file: ChosenFile, actualFormat?: string): string {
-  const format = actualFormat?.toUpperCase();
-  if (!format && file.source === 'album') return '图片';
-  const kind = format || (file.name.match(/\.([a-z0-9]+)$/i)?.[1] || '').toUpperCase();
+/** Both the filter and label must use content evidence, never the source or filename. */
+export function categoryFor(_file: ChosenFile, actualFormat?: string): string {
+  const kind = actualFormat?.toUpperCase() || '';
   if (kind === 'PSD' || kind === 'PSB') return 'PSD / PSB';
-  if (kind === 'RAW' || (!format && RAW_EXTENSIONS.some(extension => extension.toUpperCase() === kind))) return 'RAW';
+  if (kind === 'RAW') return 'RAW';
   if (kind === 'TIF' || kind === 'TIFF') return 'TIFF';
   if (kind === 'AI' || kind === 'SVG') return kind;
   if (['JPEG', 'JPG', 'PNG'].includes(kind)) return '图片';
@@ -29,7 +27,7 @@ export function appendSelected(items: readonly SelectedItem[], files: readonly C
 } {
   const admitted = files.slice(0, Math.max(0, MAX_SELECTED_ITEMS - items.length));
   return {
-    items: [...items, ...admitted.map(file => ({ ...file, id: nextId(), category: categoryFor(file), status: '待预览' as const }))],
+    items: [...items, ...admitted.map(file => ({ ...file, id: nextId(), category: '其他', status: '待预览' as const }))],
     overflow: files.length - admitted.length,
   };
 }

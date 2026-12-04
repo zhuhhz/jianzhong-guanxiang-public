@@ -6,11 +6,11 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { runInNewContext } from 'node:vm';
 import { parseArgs } from 'node:util';
-import { transformSync, buildSync } from 'esbuild';
+import { transformSync } from 'esbuild';
 import { SaxesParser } from 'saxes';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const { values } = parseArgs({ options: { source: { type: 'string', default: root }, out: { type: 'string' }, scenario: { type: 'string' }, thumbnail: { type: 'string' }, viewport: { type: 'string' } } });
+const { values } = parseArgs({ options: { source: { type: 'string', default: root }, out: { type: 'string' }, scenario: { type: 'string' }, viewport: { type: 'string' } } });
 const source = resolve(values.source), evidence = join(root, 'test-results');
 mkdirSync(evidence, { recursive: true });
 const out = values.out ? resolve(values.out) : mkdtempSync(join(evidence, 'ui-layout-'));
@@ -65,21 +65,7 @@ const scenarios = ['home','grid','search','filter','preview-landscape','preview-
 scenarios.push('share', 'preview-svg');
 if (values.scenario && !scenarios.includes(values.scenario)) throw new Error('Unknown UI scenario.');
 const items = Array.from({ length: 9 }, (_, index) => ({ id: 'fixture-' + index, name: ['很长的文件名用于布局检查', '景色', '封面'][index % 3].repeat(8) + ['.psd','.arw','.tif'][index % 3], path: '/layout-fixture/' + index, size: 1024,
-  category: ['PSD / PSB','RAW','TIFF'][index % 3], formatLabel: ['PSD','RAW','TIFF'][index % 3], thumbnailPath: '', status: '待预览', source: 'chat-all' }));
-let thumbnailFixture;
-if (values.thumbnail) {
-  const bytes = readFileSync(resolve(values.thumbnail));
-  if (bytes.length > 512 * 1024) throw new Error('Supplied JPEG exceeds the 512 KiB thumbnail fixture budget.');
-  // Reuse the existing bounded marker checker rather than adding another image decoder.
-  const compiled = buildSync({ entryPoints: [join(root,'src/core/photoshop-thumbnail.ts')], bundle: true, platform: 'node', format: 'cjs', write: false });
-  const module = { exports: {} };
-  runInNewContext(compiled.outputFiles[0].text, { module, exports: module.exports });
-  const size = module.exports.checkJpegHeader(bytes);
-  if (Math.max(size.width,size.height) > 1024 || size.width * size.height > 262144) throw new Error('Supplied JPEG exceeds the thumbnail pixel budget.');
-  items[0].thumbnailPath = 'data:image/jpeg;base64,' + bytes.toString('base64');
-  thumbnailFixture = { source: 'SUPPLIED_LOCAL_JPEG', sha256: createHash('sha256').update(bytes).digest('hex'), bytes: bytes.length, ...size,
-    otherCards: 'SYNTHETIC_METADATA_PLACEHOLDERS', nativeImageComponent: 'NOT_RUN' };
-}
+  category: ['PSD / PSB','RAW','TIFF'][index % 3], formatLabel: ['PSD','RAW','TIFF'][index % 3], status: '待预览', source: 'chat-all' }));
 function fixture(scenario, theme) {
   const data = { ...definition.data, theme, limitsOpen: true, selectedItems: items, visibleItems: items, selectedCount: 9, selectedQuery: '', selectedCategory: '全部',
     fileFacts: [{ label: '识别格式', value: 'PSD' }, { label: '图像画布', value: '6000 × 4000 px' }] };
@@ -134,13 +120,8 @@ function inspectResponsive() {
       const name = cell.querySelector('.selected-name'), style = getComputedStyle(name), bounds = box(cell), label = box(name);
       if (label.left < bounds.left - 1 || label.right > bounds.right + 1 || label.height > 27
         || style.whiteSpace !== 'nowrap' || style.textOverflow !== 'ellipsis') issues.push('grid-filename-overlap');
-      const thumbnail = cell.querySelector('.selection-thumbnail');
-      if (thumbnail) {
-        const a = box(thumbnail), b = box(cell.querySelector('.selection-card'));
-        if (Math.abs(a.width - b.width) > 1 || Math.abs(a.height - b.height) > 1
-          || getComputedStyle(thumbnail).objectFit !== 'contain') issues.push('grid-thumbnail-not-contained');
-      }
     }
+    if (grid.querySelector('.selection-grid img') || grid.querySelectorAll('.selection-placeholder').length !== grid.querySelectorAll('.selection-card').length) issues.push('grid-must-use-file-icons');
     checkSiblings('.selection-controls > wx-button,.selection-controls > span', 'grid-controls-overlap');
     checkSiblings('.selection-add > wx-button', 'grid-add-controls-overlap');
     const input = grid.querySelector('.selected-search');
@@ -241,7 +222,7 @@ try {
     await send('Page.navigate',{url:pathToFileURL(html).href}); await delay(100);
     // fitPreviewFrame is deferred through native-style nextTick; don't measure its initial elastic placeholder.
     await send('Runtime.evaluate',{awaitPromise:true,expression:`new Promise(resolve=>{const until=Date.now()+1500;const ready=()=>{if(!window.page?.data.previewPath||window.page.data.stageStyle||Date.now()>=until)resolve();else setTimeout(ready,20)};ready()})`});
-    const inspection = `JSON.stringify((()=>{const bad=[];const rect=s=>document.querySelector(s)?.getBoundingClientRect();const inside=(r)=>r&&r.left>=-1&&r.right<=innerWidth+1&&r.top>=-1&&r.bottom<=innerHeight+1;const visible=e=>e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0;const scroll=document.querySelector('.selection-scroll');if(document.documentElement.scrollWidth>innerWidth+1)bad.push('page-horizontal-overflow');if(scroll&&scroll.scrollWidth>scroll.clientWidth+1)bad.push('grid-horizontal-overflow');const cards=[...document.querySelectorAll('.selection-card')].map(e=>e.getBoundingClientRect());if(cards.length){if(cards.some(r=>Math.abs(r.width-r.height)>1||r.width>211))bad.push('grid-card-size');const columns=new Set(cards.map(r=>Math.round(r.left))).size;if(columns!==(innerWidth<320?2:3))bad.push('grid-columns');if(!inside(rect('.selection-footer')))bad.push('grid-footer-outside');const heading=rect('.selection-heading'),back=rect('.selection-back'),theme=rect('.selection-theme');if(back.right>heading.left+1||heading.right>theme.left+1)bad.push('grid-header-overlap')}const home=rect('.home');if(home&&home.width>641)bad.push('home-unbounded-width');const stage=rect('.stage');if(stage&&(!inside(stage)||stage.height<1))bad.push('stage-outside');const save=rect('.save-slot');if(save&&!inside(save))bad.push('save-outside');const tools=[...document.querySelectorAll('.toolbar wx-button')].filter(visible).map(e=>e.getBoundingClientRect());if(tools.some(r=>r.left<0||r.right>innerWidth+1))bad.push('toolbar-outside');const position=rect('.selected-navigation > span');if(position&&position.height>25)bad.push('file-position-wrapped');const zoom=rect('.zoom-value');if(zoom&&zoom.width<28)bad.push('zoom-label-squeezed');for(const cls of ['.theme-sheet','.preview-details-sheet','.export-panel']){const r=rect(cls);if(r&&!inside(r))bad.push(cls+'-outside')}const cancel=document.querySelector('.export-panel wx-button');if(cancel&&!inside(cancel.getBoundingClientRect())&&document.querySelector('.export-panel').scrollHeight<=document.querySelector('.export-panel').clientHeight)bad.push('cancel-unreachable');const homeCheck=(${inspectHome.toString()})();bad.push(...homeCheck.issues);const responsive=(${inspectResponsive.toString()})();bad.push(...responsive.issues);const thumbnailMetrics=[...document.querySelectorAll('img.selection-thumbnail')].map(e=>({width:e.naturalWidth,height:e.naturalHeight,loaded:e.complete&&e.naturalWidth>0}));if(thumbnailMetrics.some(e=>!e.loaded||Math.max(e.width,e.height)>1024||e.width*e.height>262144))bad.push('supplied-thumbnail-invalid');const sharing=window.page.data.busyText==='正在打开图片分享…';const shareMetrics=sharing?{busyText:window.page.data.busyText,busy:window.page.data.busy,saveDisabled:!!document.querySelector('.save-button[disabled]'),statusVisible:[...document.querySelectorAll('.detail-loading')].some(e=>e.textContent.includes(window.page.data.busyText)),nativeShareMenu:'NOT_RUN'}:null;if(shareMetrics&&(!shareMetrics.saveDisabled||!shareMetrics.statusVisible))bad.push('share-state-feedback-missing');return {issues:bad,homeMetrics:homeCheck.metrics,responsiveMetrics:responsive.metrics,shareMetrics,thumbnailMetrics,viewport:[innerWidth,innerHeight],cardWidth:cards[0]?.width,stage:stage?{width:stage.width,height:stage.height}:null,frameStyle:window.page.data.stageStyle}})())`;
+    const inspection = `JSON.stringify((()=>{const bad=[];const rect=s=>document.querySelector(s)?.getBoundingClientRect();const inside=(r)=>r&&r.left>=-1&&r.right<=innerWidth+1&&r.top>=-1&&r.bottom<=innerHeight+1;const visible=e=>e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0;const scroll=document.querySelector('.selection-scroll');if(document.documentElement.scrollWidth>innerWidth+1)bad.push('page-horizontal-overflow');if(scroll&&scroll.scrollWidth>scroll.clientWidth+1)bad.push('grid-horizontal-overflow');const cards=[...document.querySelectorAll('.selection-card')].map(e=>e.getBoundingClientRect());if(cards.length){if(cards.some(r=>Math.abs(r.width-r.height)>1||r.width>211))bad.push('grid-card-size');const columns=new Set(cards.map(r=>Math.round(r.left))).size;if(columns!==(innerWidth<320?2:3))bad.push('grid-columns');if(!inside(rect('.selection-footer')))bad.push('grid-footer-outside');const heading=rect('.selection-heading'),back=rect('.selection-back'),theme=rect('.selection-theme');if(back.right>heading.left+1||heading.right>theme.left+1)bad.push('grid-header-overlap')}const home=rect('.home');if(home&&home.width>641)bad.push('home-unbounded-width');const stage=rect('.stage');if(stage&&(!inside(stage)||stage.height<1))bad.push('stage-outside');const save=rect('.save-slot');if(save&&!inside(save))bad.push('save-outside');const tools=[...document.querySelectorAll('.toolbar wx-button')].filter(visible).map(e=>e.getBoundingClientRect());if(tools.some(r=>r.left<0||r.right>innerWidth+1))bad.push('toolbar-outside');const position=rect('.selected-navigation > span');if(position&&position.height>25)bad.push('file-position-wrapped');const zoom=rect('.zoom-value');if(zoom&&zoom.width<28)bad.push('zoom-label-squeezed');for(const cls of ['.theme-sheet','.preview-details-sheet','.export-panel']){const r=rect(cls);if(r&&!inside(r))bad.push(cls+'-outside')}const cancel=document.querySelector('.export-panel wx-button');if(cancel&&!inside(cancel.getBoundingClientRect())&&document.querySelector('.export-panel').scrollHeight<=document.querySelector('.export-panel').clientHeight)bad.push('cancel-unreachable');const homeCheck=(${inspectHome.toString()})();bad.push(...homeCheck.issues);const responsive=(${inspectResponsive.toString()})();bad.push(...responsive.issues);const sharing=window.page.data.busyText==='正在打开图片分享…';const shareMetrics=sharing?{busyText:window.page.data.busyText,busy:window.page.data.busy,saveDisabled:!!document.querySelector('.save-button[disabled]'),statusVisible:[...document.querySelectorAll('.detail-loading')].some(e=>e.textContent.includes(window.page.data.busyText)),nativeShareMenu:'NOT_RUN'}:null;if(shareMetrics&&(!shareMetrics.saveDisabled||!shareMetrics.statusVisible))bad.push('share-state-feedback-missing');return {issues:bad,homeMetrics:homeCheck.metrics,responsiveMetrics:responsive.metrics,shareMetrics,viewport:[innerWidth,innerHeight],cardWidth:cards[0]?.width,stage:stage?{width:stage.width,height:stage.height}:null,frameStyle:window.page.data.stageStyle}})())`;
     const inspected=await send('Runtime.evaluate',{returnByValue:true,expression:inspection});
     const actual=JSON.parse(inspected.result.value);
     writeFileSync(join(out,id+'.png'),Buffer.from((await send('Page.captureScreenshot',{format:'png'})).data,'base64'));
@@ -262,7 +243,7 @@ try {
       results.push({id:resizeId,theme,scenario:'resize-'+scenario,resizedFrom:[width,height],fileAndExportPreserved:preserved,...resized});
     }
   }
-  const report={environment:'DESKTOP_LAYOUT_WITH_NATIVE_BUTTON_DEFAULTS_NOT_WECHAT_RUNTIME',source,thumbnailFixture,sourceHashes:Object.fromEntries(Object.entries(inputs).map(([key,value])=>[key,createHash('sha256').update(value).digest('hex')])),cases:results.length,failed:results.filter(r=>r.issues.length).length,results};
+  const report={environment:'DESKTOP_LAYOUT_WITH_NATIVE_BUTTON_DEFAULTS_NOT_WECHAT_RUNTIME',source,sourceHashes:Object.fromEntries(Object.entries(inputs).map(([key,value])=>[key,createHash('sha256').update(value).digest('hex')])),cases:results.length,failed:results.filter(r=>r.issues.length).length,results};
   writeFileSync(join(out,'results.json'),JSON.stringify(report,null,2));
   console.log(JSON.stringify({output:out,cases:report.cases,failed:report.failed,failures:results.filter(r=>r.issues.length).map(({id,issues})=>({id,issues}))},null,2));
   if(report.failed)process.exitCode=1;
